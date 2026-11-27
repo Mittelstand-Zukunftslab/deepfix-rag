@@ -9,6 +9,7 @@ compatibility:
 skills_directory: "../../.agents/skills"
 skills:
   - "../../.agents/skills/optimization-loop/SKILL.md"
+  - "../../.agents/skills/hpo-search/SKILL.md"
   - "../../.agents/skills/diagnostic-server/SKILL.md"
   - "../../.agents/skills/chunking-tuning/SKILL.md"
   - "../../.agents/skills/hybrid-fusion-tuning/SKILL.md"
@@ -21,7 +22,6 @@ skills:
   - "../../.agents/skills/multi-hop-aggregation/SKILL.md"
 aliases:
   embedding-selection: retrieval-backend-selection
-  query-rewriting: hybrid-fusion-tuning
 tool_requirements:
   - command: deepfix
     purpose: "Deterministic CLI execution layer for RAG operations."

@@ -1,5 +1,28 @@
+# Local services for DeepFix.
+# Credentials are read from .env (see example.env):
+#   MEMGRAPH_USERNAME, MEMGRAPH_PASSWORD
+#   FALKORDB_PASSWORD
+#   S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY
+#   API_SERVER_KEY, OPENROUTER_API_KEY, HERMES_CHAT_API_SERVER_KEY
+#   OPTIMIZATION_AGENT, HERMES_BASE_URL
+#   HERMES_S3_ACCESS_KEY_ID, HERMES_S3_SECRET_ACCESS_KEY
+#   MLFLOW_BACKEND_STORE_URI,
+#   MLFLOW_SERVER_ALLOWED_HOSTS, MLFLOW_SERVER_CORS_ALLOWED_ORIGINS
+#   MLFLOW_PUBLIC_HOST, MLFLOW_BASIC_AUTH_USERS
+#   MLFLOW_DEV_RAG_EXPERIMENT
+#   RUSTFS_CONSOLE_ENABLE
+#   DEEPFIX_SERVER_DATABASE_URL
+#   BETTER_AUTH_SECRET, WEB_ORIGIN, API_INTERNAL_URL, AUTH_JWKS_URL, ALLOWED_EMAIL_DOMAINS
+#   LLM_API_KEY, EMBEDDING_API_KEY, COHERE_API_KEY
+#   LLM_MODEL, LLM_JUDGE_MODEL, EMBEDDING_MODEL, COHERE_MODEL
+#   HERMES_MODEL, HERMES_MODEL_PROVIDER
+#   DEEPFIX_LLM_MODEL_NAME
+#
+#   docker compose up -d
+
 include:
   - compose.hermes.yml
+  - compose.graphdb.yml
 
 services:
 
@@ -21,13 +44,18 @@ services:
   rustfs:
     image: rustfs/rustfs:latest
     container_name: rustfs
-    ports:
-      - "9000:9000" # S3 API
-      - "9001:9001" # Console
+    # No published ports. The S3 API and the console are reachable only from
+    # the Compose network, so every caller uses S3_ENDPOINT_URL=http://rustfs:9000
+    # and no request leaves the host. See "MLflow and RustFS lockdown" in
+    # README.md before re-adding a port.
     environment:
       RUSTFS_ADDRESS: ":9000"
       RUSTFS_CONSOLE_ADDRESS: ":9001"
-      RUSTFS_CONSOLE_ENABLE: "true"
+      # The console has no consumer in this repository and is the only
+      # full-control surface with no IAM policy in front of it, so it is off by
+      # default. Set RUSTFS_CONSOLE_ENABLE=true only on a private network, and
+      # rebuild this service alone.
+      RUSTFS_CONSOLE_ENABLE: ${RUSTFS_CONSOLE_ENABLE:-false}
       RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY_ID:-rustfsadmin}
       RUSTFS_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:-rustfsadmin}
     mem_limit: 1G
@@ -48,18 +76,62 @@ services:
   mlflow:
     image: ghcr.io/mlflow/mlflow:v3.15.1
     container_name: mlflow
-    ports:
-      - "5000:5000"
+    # No published port. MLflow has no authentication of its own, so the only
+    # safe way to run it is to keep it off the internet. Every machine caller
+    # (backend-api, hermes, diagnostic-agent) reaches it at
+    # MLFLOW_TRACKING_URI=http://mlflow:5000 over the Compose network.
+    #
+    # A human reads the UI through the two routers defined here: the `web`
+    # entrypoint redirects to HTTPS, and the `websecure` one terminates TLS and
+    # requires the `deepfix-mlflow-auth` basic-auth middleware. Both are labels
+    # in this file rather than a Dokploy Domain entry, so a redeploy cannot
+    # detach the middleware.
+    #
+    # Remove the Dokploy Domain entry for `mlflow`. A leftover entry creates a
+    # second router for the same Host; the priority below keeps this one winning,
+    # so the request is still challenged, but a single router is the intent.
+    #
+    # Because Dokploy only attaches a service to dokploy-network when that
+    # service has a Domain, and these routers replace the Domain, the service
+    # joins the network itself below. `traefik.docker.network` says which of its
+    # two networks Traefik should dial, so the router cannot resolve the
+    # container's `default`-network address instead.
+    #
+    # Two values fail closed. Empty MLFLOW_BASIC_AUTH_USERS is never read as
+    # "no auth": with no entries nobody authenticates, so Traefik refuses every
+    # request to the router. An unset MLFLOW_PUBLIC_HOST leaves the rule on the
+    # reserved `deepfix-mlflow.invalid`, which matches no real request. Either
+    # way the UI does not open. backend-api, hermes, and diagnostic-agent are
+    # unaffected because they use mlflow:5000 inside the Compose network.
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=dokploy-network"
+      - "traefik.http.services.deepfix-mlflow.loadbalancer.server.port=5000"
+      - "traefik.http.routers.deepfix-mlflow.rule=Host(`${MLFLOW_PUBLIC_HOST:-deepfix-mlflow.invalid}`)"
+      - "traefik.http.routers.deepfix-mlflow.entrypoints=web"
+      - "traefik.http.routers.deepfix-mlflow.middlewares=redirect-to-https@file,deepfix-mlflow-auth"
+      - "traefik.http.routers.deepfix-mlflow.service=deepfix-mlflow"
+      - "traefik.http.routers.deepfix-mlflow.priority=1000"
+      - "traefik.http.routers.deepfix-mlflow-tls.rule=Host(`${MLFLOW_PUBLIC_HOST:-deepfix-mlflow.invalid}`)"
+      - "traefik.http.routers.deepfix-mlflow-tls.entrypoints=websecure"
+      - "traefik.http.routers.deepfix-mlflow-tls.tls=true"
+      - "traefik.http.routers.deepfix-mlflow-tls.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.deepfix-mlflow-tls.middlewares=deepfix-mlflow-auth"
+      - "traefik.http.routers.deepfix-mlflow-tls.service=deepfix-mlflow"
+      - "traefik.http.routers.deepfix-mlflow-tls.priority=1000"
+      - "traefik.http.middlewares.deepfix-mlflow-auth.basicauth.users=${MLFLOW_BASIC_AUTH_USERS:-}"
+    networks:
+      - default
+      - dokploy-network
     volumes:
       - mlflow_artifacts:/opt/mlflow/data
     environment:
       MLFLOW_BACKEND_STORE_URI: sqlite:////opt/mlflow/data/mlflow.db
       # MLflow 3.x matches the Host header exactly (hostname and hostname:port
       # are different entries). Setting this replaces the localhost defaults.
-      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: false
-      MLFLOW_SERVER_ALLOWED_HOSTS: "${MLFLOW_SERVER_ALLOWED_HOSTS:-hermes,openhands,localhost,diagnostic-agent,mlflow,mlflow:5000,localhost:5000,127.0.0.1,127.0.0.1:5000,backend-api,deepfix-mlflow.mittelstand-zukunftslab.de}"
-      MLFLOW_SERVER_CORS_ALLOWED_ORIGINS: "${MLFLOW_SERVER_CORS_ALLOWED_ORIGINS:-http://hermes,http://openhands,http://localhost,http://diagnostic-agent,http://mlflow:5000,http://backend-api:8000,https://deepfix-mlflow.mittelstand-zukunftslab.de}"
-    mem_limit: 1G
+      MLFLOW_SERVER_ALLOWED_HOSTS: "${MLFLOW_SERVER_ALLOWED_HOSTS:-hermes,localhost,diagnostic-agent,mlflow,mlflow:5000,localhost:5000,127.0.0.1,127.0.0.1:5000,backend-api,deepfix-mlflow.mittelstand-zukunftslab.de}"
+      MLFLOW_SERVER_CORS_ALLOWED_ORIGINS: "${MLFLOW_SERVER_CORS_ALLOWED_ORIGINS:-http://hermes,http://localhost,http://diagnostic-agent,http://mlflow:5000,http://backend-api:8000,https://deepfix-mlflow.mittelstand-zukunftslab.de}"
+    mem_limit: 2G
     command: mlflow server --host 0.0.0.0 --port 5000 --workers 1 --artifacts-destination /opt/mlflow/data/artifacts --default-artifact-root mlflow-artifacts:/
     healthcheck:
       test:
@@ -81,7 +153,8 @@ services:
     environment:
       DEEPFIX_LLM_API_KEY: ${DEEPFIX_LLM_API_KEY:-}
       DEEPFIX_LLM_BASE_URL: ${DEEPFIX_LLM_BASE_URL:-https://openrouter.ai/api/v1}
-      DEEPFIX_LLM_MODEL_NAME: ${DEEPFIX_LLM_MODEL_NAME:-qwen/qwen3.8-flash}
+      # The diagnostic server's own model. No default here: example.env sets it.
+      DEEPFIX_LLM_MODEL_NAME: ${DEEPFIX_LLM_MODEL_NAME:-}
       DEEPFIX_LLM_TEMPERATURE: ${DEEPFIX_LLM_TEMPERATURE:-0.7}
       DEEPFIX_LLM_MAX_TOKENS: ${DEEPFIX_LLM_MAX_TOKENS:-8000}
       DEEPFIX_LLM_CACHE: ${DEEPFIX_LLM_CACHE:-1}
@@ -132,11 +205,37 @@ services:
       dockerfile: Dockerfile
     image: deepfix-api
     container_name: deepfix-api
-    ports:
-      - "8000:8000"
+    # No published port. Traefik reaches this container on 8000 over
+    # dokploy-network, so nothing on the host can reach the API except through a
+    # router that terminates TLS. Both routers are declared here, with the API's
+    # own host from DEEPFIX_API_HOST, so routing survives a redeploy that drops
+    # Dokploy's Domain-injected labels. `traefik.docker.network` picks
+    # dokploy-network over `default`, where no Traefik listens.
+    #
+    # Remove any Dokploy Domain entry for `backend-api`: it would add a second
+    # router for the same Host. See "Published ports" in README.md before
+    # re-adding a port mapping.
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=dokploy-network"
+      - "traefik.http.services.deepfix-api.loadbalancer.server.port=8000"
+      - "traefik.http.routers.deepfix-api.rule=Host(`${DEEPFIX_API_HOST:-deepfix-api.invalid}`)"
+      - "traefik.http.routers.deepfix-api.entrypoints=web"
+      - "traefik.http.routers.deepfix-api.middlewares=redirect-to-https@file"
+      - "traefik.http.routers.deepfix-api.service=deepfix-api"
+      - "traefik.http.routers.deepfix-api-tls.rule=Host(`${DEEPFIX_API_HOST:-deepfix-api.invalid}`)"
+      - "traefik.http.routers.deepfix-api-tls.entrypoints=websecure"
+      - "traefik.http.routers.deepfix-api-tls.tls=true"
+      - "traefik.http.routers.deepfix-api-tls.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.deepfix-api-tls.service=deepfix-api"
+    networks:
+      - default
+      - dokploy-network
     environment:
       WEB_ORIGIN: ${WEB_ORIGIN:-http://web:8080}
       AUTH_JWKS_URL: ${AUTH_JWKS_URL:-http://web:8080/api/auth/jwks}
+      # Console level for the deepfix_rag and apscheduler loggers on stdout.
+      DEEPFIX_LOG_LEVEL: ${DEEPFIX_LOG_LEVEL:-INFO}
       PRODUCT_DATA_DIR: /data/product
       WORKSPACE_DIR: /data/workspace
       MEMGRAPH_URL: bolt://memgraph:7687
@@ -151,31 +250,78 @@ services:
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-rustfsadmin}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-rustfsadmin}
       MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
-      MLFLOW_EXPERIMENT_ID: ${MLFLOW_EXPERIMENT_ID:-}
       MLFLOW_DEV_RAG_EXPERIMENT: ${MLFLOW_DEV_RAG_EXPERIMENT:-dev_rag_experiment}
       DEEPFIX_SERVER_URL: ${DEEPFIX_SERVER_URL:-http://diagnostic-agent:8844}
-      OH_SESSION_HOST: ${OH_SESSION_HOST:-http://openhands:8000}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
-      LLM_MODEL: ${LLM_MODEL:-anthropic/claude-haiku-5.5}
+      # Model ids come from .env. There is no code default: `deepfix eval` and
+      # the judge fail naming the variable when it is empty.
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_JUDGE_MODEL: ${LLM_JUDGE_MODEL:-}
       DEEPFIX_LLM_DROP_PARAMS: ${DEEPFIX_LLM_DROP_PARAMS:-1}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-https://openrouter.ai/api/v1}
-      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-perplexity/pplx-embed-v1-4b}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
       COHERE_API_KEY: ${COHERE_API_KEY:-}
+      # The key the rerank call actually authorizes with. The client reads this
+      # first and falls back to COHERE_API_KEY only when it is empty.
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       COHERE_BASE_URL: ${COHERE_BASE_URL:-https://openrouter.ai/api/v1}
-      COHERE_MODEL: ${COHERE_MODEL:-cohere/rerank-4-fast}
+      COHERE_MODEL: ${COHERE_MODEL:-}
       DEEPFIX_LLM_API_KEY: ${DEEPFIX_LLM_API_KEY:-}
       DEEPFIX_LLM_BASE_URL: ${DEEPFIX_LLM_BASE_URL:-https://openrouter.ai/api/v1}
-      DEEPFIX_LLM_MODEL_NAME: ${DEEPFIX_LLM_MODEL_NAME:-openai/gpt-6-luna-pro}
-      OPENHANDS_PYTHON: ${OPENHANDS_PYTHON:-/opt/openhands-agent/.venv/bin/python}
+      DEEPFIX_LLM_MODEL_NAME: ${DEEPFIX_LLM_MODEL_NAME:-}
       OPTIMIZATION_MIN_DEV_QUESTIONS: ${OPTIMIZATION_MIN_DEV_QUESTIONS:-50}
       OPTIMIZATION_MIN_NEW_DEV_QUESTIONS: ${OPTIMIZATION_MIN_NEW_DEV_QUESTIONS:-10}
       OPTIMIZATION_MIN_HOLDOUT_QUESTIONS: ${OPTIMIZATION_MIN_HOLDOUT_QUESTIONS:-15}
       OPTIMIZATION_MIN_PRIMARY_DELTA: ${OPTIMIZATION_MIN_PRIMARY_DELTA:-0.025}
       OPTIMIZATION_SECONDARY_TOLERANCE: ${OPTIMIZATION_SECONDARY_TOLERANCE:--0.01}
       OPTIMIZATION_RUN_TIMEOUT_HOURS: ${OPTIMIZATION_RUN_TIMEOUT_HOURS:-3}
-      OPTIMIZATION_GOAL_ROUNDS: ${OPTIMIZATION_GOAL_ROUNDS:-3}
+      OPTIMIZATION_HEARTBEAT_STALL_MINUTES: ${OPTIMIZATION_HEARTBEAT_STALL_MINUTES:-5}
+      OPTIMIZATION_AGENT: ${OPTIMIZATION_AGENT:-hermes}
+      HERMES_BASE_URL: ${HERMES_BASE_URL:-http://hermes:8642}
+      # The API posts this id on POST /v1/runs. It must match the sandbox's model.
+      HERMES_MODEL: ${HERMES_MODEL:-}
+      HERMES_MODEL_PROVIDER: ${HERMES_MODEL_PROVIDER:-openrouter}
+      API_SERVER_KEY: ${API_SERVER_KEY:-}
+      # Admin Hermes chat. Off by default: nothing listens on 8643 and no chat
+      # gateway exists. Typed fields use a non-empty default so an unset .env
+      # cannot raise bool_parsing or int_parsing.
+      HERMES_CHAT_ENABLED: ${HERMES_CHAT_ENABLED:-false}
+      HERMES_CHAT_BASE_URL: ${HERMES_CHAT_BASE_URL:-http://hermes:8643}
+      # Empty falls back to HERMES_MODEL, so a default deploy runs one model.
+      HERMES_CHAT_MODEL: ${HERMES_CHAT_MODEL:-}
+      HERMES_CHAT_API_SERVER_KEY: ${HERMES_CHAT_API_SERVER_KEY:-}
+      MLFLOW_HERMES_CHAT_EXPERIMENT: ${MLFLOW_HERMES_CHAT_EXPERIMENT:-deepfix_hermes_chat}
+      ADMIN_CHAT_MAX_PROMPT_CHARS: ${ADMIN_CHAT_MAX_PROMPT_CHARS:-48000}
+      ADMIN_CHAT_MAX_MESSAGES: ${ADMIN_CHAT_MAX_MESSAGES:-60}
+      ADMIN_CHAT_TURN_TIMEOUT_SECONDS: ${ADMIN_CHAT_TURN_TIMEOUT_SECONDS:-300}
+      ADMIN_CHAT_DIGEST_MAX_CHARS: ${ADMIN_CHAT_DIGEST_MAX_CHARS:-6000}
+      ADMIN_CHAT_MAX_TURNS_PER_WINDOW: ${ADMIN_CHAT_MAX_TURNS_PER_WINDOW:-30}
+      ADMIN_CHAT_TURN_WINDOW_SECONDS: ${ADMIN_CHAT_TURN_WINDOW_SECONDS:-300}
+      ADMIN_CHAT_MAX_CONCURRENT_TURNS: ${ADMIN_CHAT_MAX_CONCURRENT_TURNS:-2}
+      ADMIN_CHAT_ACTION_TTL_SECONDS: ${ADMIN_CHAT_ACTION_TTL_SECONDS:-600}
+      ADMIN_CHAT_STEP_TAIL: ${ADMIN_CHAT_STEP_TAIL:-50}
+      ADMIN_CHAT_STEP_READ_BYTES: ${ADMIN_CHAT_STEP_READ_BYTES:-65536}
+      # Audit rows older than this many days are pruned hourly. 0 keeps them.
+      ADMIN_CHAT_AUDIT_RETENTION_DAYS: ${ADMIN_CHAT_AUDIT_RETENTION_DAYS:-14}
+      # Ask chat bounds (D-8). Every value needs a non-empty default: the service
+      # has an explicit allowlist with no env_file, and a typed field with an
+      # empty value raises at startup instead of taking its default.
+      ASK_CHAT_MAX_TURNS_PER_WINDOW: ${ASK_CHAT_MAX_TURNS_PER_WINDOW:-20}
+      ASK_CHAT_TURN_WINDOW_SECONDS: ${ASK_CHAT_TURN_WINDOW_SECONDS:-300}
+      ASK_CHAT_MAX_CONCURRENT_TURNS: ${ASK_CHAT_MAX_CONCURRENT_TURNS:-4}
+      ASK_CHAT_MAX_TOOL_CALLS: ${ASK_CHAT_MAX_TOOL_CALLS:-3}
+      ASK_CHAT_MAX_HISTORY_MESSAGES: ${ASK_CHAT_MAX_HISTORY_MESSAGES:-12}
+      ASK_CHAT_MAX_MESSAGE_CHARS: ${ASK_CHAT_MAX_MESSAGE_CHARS:-4000}
+      ASK_CHAT_MAX_PASSAGE_CHARS: ${ASK_CHAT_MAX_PASSAGE_CHARS:-1200}
+      ASK_CHAT_TURN_TIMEOUT_SECONDS: ${ASK_CHAT_TURN_TIMEOUT_SECONDS:-120}
+      # Reasoning budget and output cap (D-12). "off" is the default because a
+      # reasoning model left to its provider default streams nothing but hidden
+      # thinking, which reads as a hung page.
+      ASK_CHAT_REASONING: ${ASK_CHAT_REASONING:-off}
+      ASK_CHAT_TOOL_STEP_REASONING: ${ASK_CHAT_TOOL_STEP_REASONING:-low}
+      ASK_CHAT_MAX_OUTPUT_TOKENS: ${ASK_CHAT_MAX_OUTPUT_TOKENS:-2048}
     volumes:
       - api_data:/data
     restart: unless-stopped
@@ -185,8 +331,30 @@ services:
       context: ./web
     image: deepfix-web
     container_name: deepfix-web
-    ports:
-      - "8080:8080"
+    # No published port: Traefik terminates TLS and proxies to this container on
+    # 8080 over dokploy-network. Both routers are declared here, with the app's
+    # own host from DEEPFIX_WEB_HOST, so routing survives a redeploy that drops
+    # Dokploy's Domain-injected labels. `traefik.docker.network` picks
+    # dokploy-network over `default`, where no Traefik listens.
+    #
+    # Remove any Dokploy Domain entry for `web`: it would add a second router for
+    # the same Host. See "Published ports" in README.md.
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=dokploy-network"
+      - "traefik.http.services.deepfix-web.loadbalancer.server.port=8080"
+      - "traefik.http.routers.deepfix-web.rule=Host(`${DEEPFIX_WEB_HOST:-deepfix.invalid}`)"
+      - "traefik.http.routers.deepfix-web.entrypoints=web"
+      - "traefik.http.routers.deepfix-web.middlewares=redirect-to-https@file"
+      - "traefik.http.routers.deepfix-web.service=deepfix-web"
+      - "traefik.http.routers.deepfix-web-tls.rule=Host(`${DEEPFIX_WEB_HOST:-deepfix.invalid}`)"
+      - "traefik.http.routers.deepfix-web-tls.entrypoints=websecure"
+      - "traefik.http.routers.deepfix-web-tls.tls=true"
+      - "traefik.http.routers.deepfix-web-tls.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.deepfix-web-tls.service=deepfix-web"
+    networks:
+      - default
+      - dokploy-network
     environment:
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-}
       BETTER_AUTH_URL: ${WEB_ORIGIN:-http://localhost:8080}
@@ -202,9 +370,18 @@ services:
 
 volumes:
   rustfs_data:
+  hermes_data:
   mlflow_artifacts:
   deepfix_tool_data:
   deepfix_server_data:
   web_auth:
   api_data:
-  falkordb_data:
+
+    # Dokploy's Traefik lives on this network. Only `mlflow` joins it explicitly,
+    # because its router is declared here rather than created from a Dokploy
+    # Domain. Every other service is attached by Dokploy itself when an operator
+    # gives it a Domain. `external: true` means Compose expects the network to
+    # exist already, which it does on a Dokploy host.
+networks:
+  dokploy-network:
+    external: true

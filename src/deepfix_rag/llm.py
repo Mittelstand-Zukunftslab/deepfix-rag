@@ -1,11 +1,11 @@
 """Shared LiteLLM options for every completion path in this package.
 
 Answer generation, the DeepEval judge, and evaluation all call LiteLLM.
-Some models (Claude Haiku 5.5, Opus 4.7) reject ``temperature`` other than 1.
+Some models (a Claude Haiku, an Opus) reject ``temperature`` other than 1.
 ``litellm.drop_params`` omits those arguments instead of failing the call.
 
 OpenRouter model ids keep the upstream provider in the first segment
-(``anthropic/claude-haiku-5.5``). LiteLLM reads that segment as the provider
+(``vendor/model-name``). LiteLLM reads that segment as the provider
 unless the id starts with ``openrouter/``.
 """
 
@@ -80,3 +80,8 @@ def litellm_additional_kwargs(extra: dict[str, Any] | None = None) -> dict[str, 
 # Apply once on import so later litellm calls in this process drop unsupported
 # params unless the operator turned the flag off.
 configure_litellm_drop_params()
+
+# LiteLLM prints a "Provider List" table to stdout on its first call. The API's
+# stdout carries the JSON contract and its diagnostics go to stderr, so a vendor's
+# banner in the middle of it is noise at best and a broken pipe at worst.
+litellm.suppress_debug_info = True

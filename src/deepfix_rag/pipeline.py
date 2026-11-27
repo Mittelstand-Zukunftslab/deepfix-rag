@@ -14,6 +14,7 @@ from llama_index.core import (
 from llama_index.core.base.base_retriever import BaseRetriever
 from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.core.base.llms.base import BaseLLM
+from llama_index.core.base.llms.types import LLMMetadata
 from llama_index.core.graph_stores.types import GraphStore, PropertyGraphStore
 from llama_index.core.indices.base import BaseIndex
 from llama_index.core.indices.property_graph import (
@@ -21,6 +22,7 @@ from llama_index.core.indices.property_graph import (
     SchemaLLMPathExtractor,
     VectorContextRetriever,
 )
+from llama_index.core.llms.llm import LLM
 from llama_index.core.node_parser import NodeParser, get_leaf_nodes
 from llama_index.core.response_synthesizers import (
     CompactAndRefine,
@@ -50,7 +52,6 @@ from llama_index.embeddings.openai import OpenAIEmbedding
 from llama_index.graph_stores.falkordb import FalkorDBGraphStore, FalkorDBPropertyGraphStore
 from llama_index.graph_stores.memgraph import MemgraphPropertyGraphStore
 from llama_index.llms.litellm import LiteLLM
-from llama_index.postprocessor.cohere_rerank import CohereRerank
 from llama_index.retrievers.bm25 import BM25Retriever
 from llama_index.vector_stores.lancedb import LanceDBVectorStore
 from pydantic import BaseModel, Field
@@ -66,10 +67,12 @@ from deepfix_rag.config.schema import (
     RetrievalBackend,
     VectorStoreType,
 )
-from deepfix_rag.config.settings import LOGGER, settings
+from deepfix_rag.config.settings import LOGGER, ModelNotConfigured, require_model, settings
 from deepfix_rag.data import DataLoader, build_node_parser
 from deepfix_rag.index_manifest import write_index_manifest
 from deepfix_rag.llm import litellm_additional_kwargs, resolve_litellm_model
+from deepfix_rag.query_expansion import CachingExpansionLLM, ExpansionCache
+from deepfix_rag.rerank import OpenRouterReranker, rerank_api_key
 
 
 class RetrieverEvent(Event):
@@ -97,6 +100,13 @@ class RAGResult(BaseModel):
 
     retrieval_results: list[RetrievalResult] = Field(..., description="The retrieval results")
     generated_answer: str | None = Field(None, description="The generated answer of the document")
+    dropped_results: list[RetrievalResult] = Field(
+        default_factory=list,
+        description=(
+            "Passages the relevance floor removed. They never reach generation and are not "
+            "shown as sources; they are kept so an interaction records what retrieval found."
+        ),
+    )
 
 
 class ChunkStatistics(BaseModel):
@@ -124,6 +134,52 @@ class IndexBuildMetadata(BaseModel):
     reranker_model: str = Field(..., description="Configured re-ranker model identifier.")
 
 
+class _QueryExpansionUnavailableLLM(LLM):
+    """Stand-in LLM for fusion retrieval that never expands a query.
+
+    ``QueryFusionRetriever`` only needs an LLM when ``num_queries > 1``. Passing
+    a bare ``None`` makes it fall back to ``Settings.llm``, which builds an
+    OpenAI client and would silently call the wrong endpoint. This object keeps
+    that fallback away from a retrieval-only run while still failing by name if
+    anything ever asks it for a completion.
+    """
+
+    @property
+    def metadata(self) -> LLMMetadata:
+        return LLMMetadata(model_name="query-expansion-unavailable")
+
+    def _missing(self) -> ModelNotConfigured:
+        return ModelNotConfigured(
+            "LLM_MODEL is not set. Set it in the environment (see example.env) to a model id "
+            "your endpoint serves. It is only needed for query expansion "
+            "(retrieval.query_expansion_num > 1) or answer generation."
+        )
+
+    def chat(self, messages: Any, **kwargs: Any) -> Any:
+        raise self._missing()
+
+    def complete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> Any:
+        raise self._missing()
+
+    def stream_chat(self, messages: Any, **kwargs: Any) -> Any:
+        raise self._missing()
+
+    def stream_complete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> Any:
+        raise self._missing()
+
+    async def achat(self, messages: Any, **kwargs: Any) -> Any:
+        raise self._missing()
+
+    async def acomplete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> Any:
+        raise self._missing()
+
+    async def astream_chat(self, messages: Any, **kwargs: Any) -> Any:
+        raise self._missing()
+
+    async def astream_complete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> Any:
+        raise self._missing()
+
+
 class CustomLiteLLM(LiteLLM):
     custom_context_window: int = settings.LLM_CONTEXT_WINDOW
 
@@ -140,6 +196,47 @@ class CustomLiteLLM(LiteLLM):
         return await asyncio.to_thread(self.chat, messages, **kwargs)
 
 
+def index_workflow_timeout(seconds: float | None = None) -> float | None:
+    """Timeout passed to the index workflow.
+
+    ``None`` or a non-positive value disables it. Query workflows keep the
+    ``RAGWorkflow`` default of 600 seconds.
+    """
+    value = settings.DEEPFIX_INDEX_TIMEOUT_SECONDS if seconds is None else seconds
+    if value <= 0:
+        return None
+    return float(value)
+
+
+def lancedb_storage_options(
+    uri: str,
+    *,
+    endpoint: str | None,
+    access_key: str | None,
+    secret_key: str | None,
+    region: str | None,
+) -> dict[str, str]:
+    """LanceDB object-store options for an ``s3://`` index. Empty for a local path.
+
+    An ``http://`` endpoint (the in-network RustFS URL) is refused unless
+    ``allow_http`` is set. ``https://`` endpoints are left unchanged.
+    """
+    if not str(uri).startswith("s3://"):
+        return {}
+    options: dict[str, str] = {}
+    if access_key:
+        options["aws_access_key_id"] = str(access_key)
+    if secret_key:
+        options["aws_secret_access_key"] = str(secret_key)
+    if region:
+        options["region"] = str(region)
+    if endpoint:
+        options["endpoint"] = str(endpoint)
+        if str(endpoint).startswith("http://"):
+            options["allow_http"] = "true"
+    return options
+
+
 class RAGWorkflow(Workflow):
     """Event-driven RAG Workflow supporting Ingestion, Retrieval, Reranking, and Synthesis."""
 
@@ -149,6 +246,7 @@ class RAGWorkflow(Workflow):
         llm: BaseLLM | None = None,
         embed_model: BaseEmbedding | None = None,
         timeout: float | None = 600.0,
+        expansion_cache: ExpansionCache | None = None,
         **kwargs: Any,
     ):
         super().__init__(timeout=timeout, **kwargs)
@@ -156,6 +254,9 @@ class RAGWorkflow(Workflow):
         self.llm = llm
         self.embed_model = embed_model
         self._index: BaseIndex | None = None
+        # One expansion cache shared across a study's trials and a compare's two
+        # sides, so a paraphrase is paid for once. None keeps this workflow's own.
+        self.expansion_cache = expansion_cache or ExpansionCache()
         self.last_build_metadata: IndexBuildMetadata | None = None
         backend = self.config.retrieval.backend
         self.configured_backend = backend.value if hasattr(backend, "value") else str(backend)
@@ -165,7 +266,7 @@ class RAGWorkflow(Workflow):
         if self.embed_model is not None:
             return self.embed_model
         return OpenAIEmbedding(
-            model_name=settings.EMBEDDING_MODEL,
+            model_name=require_model("EMBEDDING_MODEL"),
             api_base=settings.EMBEDDING_BASE_URL,
             api_key=settings.EMBEDDING_API_KEY,
         )
@@ -173,7 +274,7 @@ class RAGWorkflow(Workflow):
     def _get_llm(self) -> BaseLLM:
         if self.llm is not None:
             return self.llm
-        model_name = resolve_litellm_model(settings.LLM_MODEL, settings.LLM_BASE_URL)
+        model_name = resolve_litellm_model(require_model("LLM_MODEL"), settings.LLM_BASE_URL)
         return CustomLiteLLM(
             model=model_name,
             temperature=self.config.generation.temperature,
@@ -184,13 +285,20 @@ class RAGWorkflow(Workflow):
             additional_kwargs=litellm_additional_kwargs(),
         )
 
-    def _get_reranker(self) -> CohereRerank | None:
+    def _get_reranker(self) -> OpenRouterReranker | None:
         if not self.config.rerank.enabled:
             return None
-        return CohereRerank(
-            model=settings.COHERE_MODEL,
+        api_key = rerank_api_key()
+        if not api_key:
+            raise ModelNotConfigured(
+                "OPENROUTER_API_KEY is not set. Rerank calls OpenRouter's /rerank endpoint "
+                "with that key, and COHERE_API_KEY is only read as a fallback when it is "
+                "empty."
+            )
+        return OpenRouterReranker(
+            model=require_model("COHERE_MODEL"),
             top_n=self.config.rerank.top_n,
-            api_key=settings.COHERE_API_KEY,
+            api_key=api_key,
             base_url=settings.COHERE_BASE_URL,
         )
 
@@ -198,17 +306,13 @@ class RAGWorkflow(Workflow):
 
         if self.config.retrieval.vector_store == VectorStoreType.LANCEDB:
             uri = self.config.retrieval.lancedb_index_dir
-            storage_options: dict[str, str] = {}
-
-            if uri.startswith("s3://"):
-                if settings.S3_ACCESS_KEY_ID:
-                    storage_options["aws_access_key_id"] = str(settings.S3_ACCESS_KEY_ID)
-                if settings.S3_SECRET_ACCESS_KEY:
-                    storage_options["aws_secret_access_key"] = str(settings.S3_SECRET_ACCESS_KEY)
-                if settings.S3_REGION:
-                    storage_options["region"] = str(settings.S3_REGION)
-                if settings.S3_ENDPOINT_URL:
-                    storage_options["endpoint"] = str(settings.S3_ENDPOINT_URL)
+            storage_options = lancedb_storage_options(
+                uri,
+                endpoint=settings.S3_ENDPOINT_URL,
+                access_key=settings.S3_ACCESS_KEY_ID,
+                secret_key=settings.S3_SECRET_ACCESS_KEY,
+                region=settings.S3_REGION,
+            )
 
             conn = lancedb.connect(
                 uri=uri,
@@ -500,6 +604,22 @@ class RAGWorkflow(Workflow):
                 f"PropertyGraphIndex or active graph store required for Graph retrieval, got {type(index)}"
             )
 
+    def _query_expansion_llm(self) -> BaseLLM:
+        """LLM for ``QueryFusionRetriever``, which only expands above one query.
+
+        At ``retrieval.query_expansion_num <= 1`` the fusion retriever never
+        calls an LLM, so ``LLM_MODEL`` is not required. Above one it does, and
+        ``_get_llm`` keeps failing by naming ``LLM_MODEL``.
+
+        The completion is wrapped in ``CachingExpansionLLM``: the rewrite of a
+        question is a function of that question and the requested count, so a
+        sweep that samples expansion, and a compare that scores the champion
+        beside the candidate, reuse one completion instead of paying per pass.
+        """
+        if self.config.retrieval.query_expansion_num <= 1:
+            return _QueryExpansionUnavailableLLM()
+        return CachingExpansionLLM(self._get_llm(), self.expansion_cache)
+
     def _build_retriever(
         self,
         index: BaseIndex,
@@ -525,7 +645,7 @@ class RAGWorkflow(Workflow):
 
             retriever = QueryFusionRetriever(
                 [dense_retriever, bm25_retriever],
-                llm=self._get_llm(),
+                llm=self._query_expansion_llm(),
                 retriever_weights=[
                     self.config.retrieval.dense_weight,
                     self.config.retrieval.bm25_weight,
@@ -559,7 +679,7 @@ class RAGWorkflow(Workflow):
 
             retriever = QueryFusionRetriever(
                 [dense_retriever, bm25_retriever, graph_retriever],
-                llm=self._get_llm(),
+                llm=self._query_expansion_llm(),
                 retriever_weights=[w_dense, w_bm25, w_graph],
                 mode=fusion_mode_enum,
                 num_queries=self.config.retrieval.query_expansion_num,
@@ -715,7 +835,7 @@ class RAGWorkflow(Workflow):
 
     @step
     async def rerank(self, ctx: Context, ev: RetrieverEvent) -> RerankEvent:
-        """Rerank candidate nodes using CohereRerank with custom base_url."""
+        """Rerank candidate nodes, then drop the ones below the relevance floor."""
         query = await ctx.store.get("query")
         nodes = ev.nodes
         reranker = self._get_reranker()
@@ -727,7 +847,48 @@ class RAGWorkflow(Workflow):
         nodes = reranker.postprocess_nodes(nodes, query_str=query)
         LOGGER.debug(f"Reranked {len(nodes)} nodes")
 
-        return RerankEvent(nodes=nodes)
+        return RerankEvent(nodes=self._above_relevance_floor(nodes))
+
+    def _above_relevance_floor(self, nodes: list[NodeWithScore]) -> list[NodeWithScore]:
+        """Keep the nodes whose rerank score meets ``rerank.min_relevance_score``."""
+        kept, _dropped = self._ranker_split(nodes)
+        return kept
+
+    def split_by_relevance_floor(
+        self, nodes: list[NodeWithScore]
+    ) -> tuple[list[NodeWithScore], list[NodeWithScore]]:
+        """Split reranked nodes into the ones that reach generation and the dropped ones."""
+        return self._ranker_split(nodes)
+
+    def _ranker_split(
+        self, nodes: list[NodeWithScore]
+    ) -> tuple[list[NodeWithScore], list[NodeWithScore]]:
+        """Split nodes into the ones that reach generation and the ones the floor dropped.
+
+        The floor is compared against the reranker's ``relevance_score``, which is
+        the only score whose scale it was calibrated on, so it applies only when
+        rerank ran. Without rerank the retriever's own score is on a different
+        scale (hybrid fusion scores sit near 0.03) and no floor is applied. Both
+        lists keep their original order.
+        """
+        floor = self.config.rerank.min_relevance_score
+        if floor <= 0.0:
+            return list(nodes), []
+        kept: list[NodeWithScore] = []
+        dropped: list[NodeWithScore] = []
+        for node in nodes:
+            if float(node.score or 0.0) >= floor:
+                kept.append(node)
+            else:
+                dropped.append(node)
+        if dropped:
+            LOGGER.debug(
+                "Relevance floor %.3f dropped %d of %d passages",
+                floor,
+                len(dropped),
+                len(nodes),
+            )
+        return kept, dropped
 
     def convert_nodes_to_results(self, nodes: list[NodeWithScore]) -> list[RetrievalResult]:
         """Convert retrieved nodes to results keyed by parent `doc_id`, never `chunk_id`."""
@@ -760,6 +921,10 @@ class RAGWorkflow(Workflow):
                     generated_answer=None,
                 )
             )
+
+        if not ev.nodes:
+            LOGGER.info("No passage met the relevance floor. Skipping generation.")
+            return StopEvent(result=RAGResult(retrieval_results=[], generated_answer=None))
 
         summarizer = self._get_response_synthesizer()
         response = await summarizer.asynthesize(query, nodes=ev.nodes)

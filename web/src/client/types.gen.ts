@@ -5,9 +5,271 @@ export type ClientOptions = {
 };
 
 /**
+ * AskChatCitationResponse
+ *
+ * One ``[n]`` marker in an answer and the passage it resolved to.
+ */
+export type AskChatCitationResponse = {
+    /**
+     * Doc Id
+     */
+    doc_id: string;
+    /**
+     * Marker
+     *
+     * The number inside the marker, as the member sees it.
+     */
+    marker: number;
+    /**
+     * Rank
+     *
+     * The passage's rank in that turn's tool output.
+     */
+    rank: number;
+};
+
+/**
+ * AskChatCompletionRequest
+ *
+ * One Ask chat turn.
+ *
+ * ``messages`` carries the browser's view for the AI SDK's own bookkeeping; the
+ * prompt is rebuilt from the store, so the array is not trusted and only its
+ * last entry's role is checked (FR-011). ``regenerate`` marks the AI SDK's
+ * reload trigger, which replaces the newest answered turn in place (FR-015).
+ */
+export type AskChatCompletionRequest = {
+    /**
+     * Messages
+     */
+    messages: Array<ChatMessageModel>;
+    /**
+     * Regenerate
+     */
+    regenerate?: boolean;
+    /**
+     * Thread Id
+     */
+    thread_id: string;
+};
+
+/**
+ * AskChatImportRequest
+ *
+ * The browser's legacy sessions, imported once (FR-033).
+ *
+ * The list is bounded rather than unbounded: an import is one write per stored
+ * turn, so a payload past the bound is a 400 naming it instead of a long write.
+ * An empty list is accepted and creates nothing, which is what a member with
+ * nothing to import produces.
+ */
+export type AskChatImportRequest = {
+    /**
+     * Sessions
+     */
+    sessions?: Array<LegacySessionRequest>;
+};
+
+/**
+ * AskChatImportResponse
+ *
+ * What the import created and what it skipped, so the client can say so.
+ */
+export type AskChatImportResponse = {
+    /**
+     * Threads Created
+     */
+    threads_created: number;
+    /**
+     * Turns Created
+     */
+    turns_created: number;
+    /**
+     * Turns Skipped
+     */
+    turns_skipped: number;
+};
+
+/**
+ * AskChatPassageResponse
+ *
+ * One stored passage: the hit snapshot a turn's answer was built from.
+ *
+ * The text is the whole chunk, not the truncated copy sent to the model, so a
+ * reload shows what the vote records under that rank (FR-006).
+ */
+export type AskChatPassageResponse = {
+    /**
+     * Doc Id
+     */
+    doc_id: string;
+    /**
+     * Filename
+     */
+    filename: string;
+    /**
+     * Rank
+     */
+    rank: number;
+    /**
+     * Score
+     */
+    score: number;
+    /**
+     * Text
+     */
+    text: string;
+    /**
+     * Truncated
+     */
+    truncated: boolean;
+};
+
+/**
+ * AskChatRenameRequest
+ *
+ * A new thread title.
+ *
+ * The bound is on the **trimmed** title, and the store is the one that applies
+ * it: whitespace is collapsed and stripped, and only then is the length checked
+ * against 120. That is why this field's `max_length` is a payload guard rather
+ * than the rule — a title of exactly 120 characters arriving with trailing
+ * spaces is a valid rename, and a field that measured the raw string would
+ * refuse it. `min_length` is 1 so an entirely empty body field is still a
+ * validation error; a whitespace-only title passes here and is refused by the
+ * store as empty-after-trimming, which is the same 400 either way.
+ */
+export type AskChatRenameRequest = {
+    /**
+     * Title
+     *
+     * The new title. Leading and trailing whitespace is removed before the 1 to 120 character limit is applied.
+     */
+    title: string;
+};
+
+/**
+ * AskChatThreadDetailResponse
+ *
+ * A thread and its turns in order, with each turn's grounding and citations.
+ *
+ * One load is enough to draw the whole conversation, including the badges, so
+ * a reload does not issue a request per turn (FR-010).
+ */
+export type AskChatThreadDetailResponse = {
+    thread: AskChatThreadResponse;
+    /**
+     * Turns
+     */
+    turns: Array<AskChatTurnResponse>;
+};
+
+/**
+ * AskChatThreadResponse
+ *
+ * One of the member's conversations.
+ */
+export type AskChatThreadResponse = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Thread Id
+     */
+    thread_id: string;
+    /**
+     * Title
+     */
+    title: string;
+    /**
+     * Updated At
+     */
+    updated_at: string;
+};
+
+/**
+ * AskChatTurnResponse
+ *
+ * One question and the answer stored for it.
+ *
+ * ``interaction_id``, ``question`` and ``answer`` are null until the turn's
+ * ``interactions`` row exists, which is how a turn still ``running`` reports.
+ * ``passages`` is that turn's stored hit snapshot, which is what lets a reload
+ * rebuild the sources panel without a second request per answer (FR-007).
+ */
+export type AskChatTurnResponse = {
+    /**
+     * Answer
+     */
+    answer: string | null;
+    /**
+     * Citations
+     */
+    citations: Array<AskChatCitationResponse>;
+    /**
+     * Ended At
+     */
+    ended_at: string | null;
+    /**
+     * Error
+     */
+    error: string | null;
+    /**
+     * First Token Ms
+     */
+    first_token_ms: number | null;
+    grounding: Grounding | null;
+    /**
+     * Interaction Id
+     *
+     * The interactions row that holds this turn's question and answer.
+     */
+    interaction_id: string | null;
+    /**
+     * Passages
+     */
+    passages: Array<AskChatPassageResponse>;
+    /**
+     * Question
+     */
+    question: string | null;
+    /**
+     * Retrieval Query
+     */
+    retrieval_query: string | null;
+    /**
+     * Retry Of
+     */
+    retry_of: string | null;
+    /**
+     * Seq
+     */
+    seq: number;
+    /**
+     * Started At
+     */
+    started_at: string;
+    /**
+     * Status
+     */
+    status: 'running' | 'completed' | 'failed' | 'cancelled';
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
  * AskResponse
  *
  * One single-turn answer and the passages it used.
+ *
+ * ``grounding`` is how the corpus supports the answer: ``grounded`` when the
+ * answer came from the retrieved passages, ``declined`` when the model refused
+ * because the corpus does not answer the question, and ``no_relevant_sources``
+ * when no passage passed the relevance floor and no answer was attempted. The
+ * UI branches on it, so it is never absent.
  */
 export type AskResponse = {
     /**
@@ -18,6 +280,7 @@ export type AskResponse = {
      * Error
      */
     error: string | null;
+    grounding: Grounding;
     /**
      * Hits
      */
@@ -44,6 +307,382 @@ export type BodyCreateDocument = {
      * Reading
      */
     reading?: string | null;
+};
+
+/**
+ * ChatActionResponse
+ *
+ * One proposed action card.
+ */
+export type ChatActionResponse = {
+    /**
+     * Action Id
+     */
+    action_id: string;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Decided At
+     */
+    decided_at: string | null;
+    /**
+     * Expires At
+     */
+    expires_at: string;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Payload
+     *
+     * The JSON object the assistant proposed, as text.
+     */
+    payload: string;
+    /**
+     * Result
+     */
+    result: string | null;
+    /**
+     * Status
+     */
+    status: 'proposed' | 'confirmed' | 'rejected' | 'expired' | 'failed';
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * ChatAuditResponse
+ *
+ * One audit row. It holds no message text, only ids, counts, and a detail.
+ */
+export type ChatAuditResponse = {
+    /**
+     * Admin Email
+     */
+    admin_email: string;
+    /**
+     * Admin Id
+     */
+    admin_id: string;
+    /**
+     * At
+     */
+    at: string;
+    /**
+     * Detail
+     */
+    detail: string;
+    /**
+     * Event Id
+     */
+    event_id: number;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Thread Deleted
+     *
+     * True when the thread this event names has since been deleted.
+     */
+    thread_deleted: boolean;
+    /**
+     * Thread Id
+     */
+    thread_id: string | null;
+    /**
+     * Turn Id
+     */
+    turn_id: string | null;
+};
+
+/**
+ * ChatCompletionRequest
+ *
+ * An OpenAI-shaped turn request.
+ *
+ * The server rebuilds the upstream conversation from the stored thread, so this
+ * array is a consistency check rather than the prompt: the client cannot rewrite
+ * the system message or claim a history that never happened.
+ *
+ * ``retry_of`` names the earlier turn whose answer is being asked for again.
+ * With ``regenerate`` the turn is reused and its answer replaced in place, which
+ * is what the chat UI's regenerate control does: the thread does not grow a
+ * second answer beside the first. Without it, a retry opens a new turn and the
+ * thread keeps both attempts (CHAT-005).
+ */
+export type ChatCompletionRequest = {
+    /**
+     * Messages
+     */
+    messages: Array<ChatMessageModel>;
+    /**
+     * Regenerate
+     */
+    regenerate?: boolean;
+    /**
+     * Retry Of
+     */
+    retry_of?: string | null;
+    /**
+     * Thread Id
+     */
+    thread_id: string;
+};
+
+/**
+ * ChatErrorDetail
+ *
+ * The chat routes' structured error body, nested under ``detail``.
+ *
+ * A chat failure carries a stable machine-readable ``code`` beside a sentence,
+ * so the UI branches on the code and an operator can tell "turned off"
+ * (``chat_disabled``) from "turned on but broken" (``chat_misconfigured``).
+ * Only the chat routes use this shape; every other route keeps ``detail: str``.
+ */
+export type ChatErrorDetail = {
+    /**
+     * Code
+     *
+     * Stable machine-readable reason, e.g. chat_disabled.
+     */
+    code: string;
+    /**
+     * Message
+     *
+     * Sentence shown to the admin.
+     */
+    message: string;
+};
+
+/**
+ * ChatMessageModel
+ *
+ * One message the browser sends. Only ``user`` and ``assistant`` are accepted.
+ */
+export type ChatMessageModel = {
+    /**
+     * Content
+     */
+    content: string;
+    /**
+     * Role
+     */
+    role: 'user' | 'assistant';
+};
+
+/**
+ * ChatMessageResponse
+ *
+ * One stored message.
+ */
+export type ChatMessageResponse = {
+    /**
+     * Content
+     */
+    content: string;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Message Id
+     */
+    message_id: string;
+    /**
+     * Role
+     */
+    role: 'user' | 'assistant';
+    /**
+     * Seq
+     */
+    seq: number;
+    /**
+     * Turn Id
+     */
+    turn_id: string | null;
+};
+
+/**
+ * ChatThreadDetailResponse
+ *
+ * One thread with everything a page render needs.
+ */
+export type ChatThreadDetailResponse = {
+    /**
+     * Actions
+     */
+    actions: Array<ChatActionResponse>;
+    /**
+     * Messages
+     */
+    messages: Array<ChatMessageResponse>;
+    thread: ChatThreadResponse;
+    /**
+     * Turns
+     */
+    turns: Array<ChatTurnResponse>;
+};
+
+/**
+ * ChatThreadResponse
+ *
+ * One conversation.
+ */
+export type ChatThreadResponse = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Thread Id
+     */
+    thread_id: string;
+    /**
+     * Title
+     */
+    title: string;
+    /**
+     * Updated At
+     */
+    updated_at: string;
+};
+
+/**
+ * ChatThreadRunResponse
+ *
+ * One optimization run linked to a thread, with its step tail.
+ */
+export type ChatThreadRunResponse = {
+    /**
+     * Dev Delta
+     */
+    dev_delta: {
+        [key: string]: number;
+    } | null;
+    /**
+     * Ended At
+     */
+    ended_at: string | null;
+    /**
+     * Holdout Delta
+     */
+    holdout_delta: {
+        [key: string]: number;
+    } | null;
+    /**
+     * Holdout Losses
+     */
+    holdout_losses: number | null;
+    /**
+     * Holdout Wins
+     */
+    holdout_wins: number | null;
+    /**
+     * Mlflow Run Id
+     */
+    mlflow_run_id: string | null;
+    /**
+     * Mlflow Url
+     */
+    mlflow_url: string | null;
+    /**
+     * Primary Metric
+     */
+    primary_metric: string | null;
+    /**
+     * Reason
+     */
+    reason: string | null;
+    /**
+     * Run Id
+     */
+    run_id: string;
+    /**
+     * Started At
+     */
+    started_at: string;
+    /**
+     * Status
+     */
+    status: 'running' | 'skipped' | 'rejected' | 'promoted' | 'succeeded' | 'failed';
+    /**
+     * Steps
+     */
+    steps: Array<string>;
+    /**
+     * Trigger
+     */
+    trigger: 'cron' | 'manual';
+};
+
+/**
+ * ChatThreadSummaryResponse
+ *
+ * A thread in the list: the same fields plus how its newest turn ended.
+ */
+export type ChatThreadSummaryResponse = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Last Turn Status
+     */
+    last_turn_status: 'running' | 'completed' | 'failed' | 'cancelled' | null;
+    /**
+     * Thread Id
+     */
+    thread_id: string;
+    /**
+     * Title
+     */
+    title: string;
+    /**
+     * Updated At
+     */
+    updated_at: string;
+};
+
+/**
+ * ChatTurnResponse
+ *
+ * One attempt at a reply.
+ */
+export type ChatTurnResponse = {
+    /**
+     * Ended At
+     */
+    ended_at: string | null;
+    /**
+     * Error
+     */
+    error: string | null;
+    /**
+     * First Token Ms
+     */
+    first_token_ms: number | null;
+    /**
+     * Retry Of
+     */
+    retry_of: string | null;
+    /**
+     * Started At
+     */
+    started_at: string;
+    /**
+     * Status
+     */
+    status: 'running' | 'completed' | 'failed' | 'cancelled';
+    /**
+     * Turn Id
+     */
+    turn_id: string;
 };
 
 /**
@@ -146,9 +785,9 @@ export type ErrorResponse = {
     /**
      * Detail
      *
-     * Human-readable explanation of what went wrong.
+     * Human-readable explanation of what went wrong. The chat routes nest a {code, message} object here so the UI never matches on the sentence.
      */
-    detail: string;
+    detail: string | ChatErrorDetail;
 };
 
 /**
@@ -305,6 +944,13 @@ export type FeedbackSummaryResponse = {
      */
     unsynced_event_count: number;
 };
+
+/**
+ * Grounding
+ *
+ * How much the corpus supports the answer that was returned.
+ */
+export type Grounding = 'grounded' | 'declined' | 'no_relevant_sources' | 'not_searched';
 
 /**
  * HTTPValidationError
@@ -490,6 +1136,7 @@ export type InteractionResponse = {
      * Error
      */
     error: string | null;
+    grounding: Grounding;
     /**
      * Hits
      */
@@ -535,6 +1182,60 @@ export type InteractionReviewResponse = {
      * Trace Id
      */
     trace_id: string | null;
+};
+
+/**
+ * LegacySessionRequest
+ *
+ * One session from the browser's old localStorage sessions.
+ *
+ * ``createdAt`` and ``updatedAt`` are accepted as **either** an ISO string or a
+ * millisecond epoch number, because the retired page wrote ``Date.now()`` values
+ * and a strict string field rejected every real payload with a 422 — which reached
+ * the member as "your earlier conversations could not be carried over". The store
+ * only reads them as display timestamps, so both forms are normalised to a string.
+ */
+export type LegacySessionRequest = {
+    /**
+     * Createdat
+     */
+    createdAt?: string | number | number | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Title
+     */
+    title?: string;
+    /**
+     * Turns
+     */
+    turns?: Array<LegacyTurnRequest>;
+    /**
+     * Updatedat
+     */
+    updatedAt?: string | number | number | null;
+};
+
+/**
+ * LegacyTurnRequest
+ *
+ * One turn from the browser's old localStorage sessions.
+ */
+export type LegacyTurnRequest = {
+    /**
+     * Answer
+     */
+    answer?: string | null;
+    /**
+     * Interactionid
+     */
+    interactionId?: string | null;
+    /**
+     * Userquery
+     */
+    userQuery?: string;
 };
 
 /**
@@ -649,12 +1350,24 @@ export type OptimizationRunSummary = {
  * OptimizationStatusResponse
  *
  * Schedule, champion diff, and the 20 most recent runs.
+ *
+ * ``chat_enabled`` is the admin chat's switch (D-2). It rides here rather than
+ * on a chat route so the disabled page can render without calling one, and so
+ * the eleven chat routes stay exactly eleven.
  */
 export type OptimizationStatusResponse = {
+    /**
+     * Agent
+     */
+    agent: 'hermes';
     /**
      * Agent Available
      */
     agent_available: boolean;
+    /**
+     * Agent Unavailable Message
+     */
+    agent_unavailable_message: string | null;
     /**
      * Champion Config Path
      */
@@ -665,6 +1378,10 @@ export type OptimizationStatusResponse = {
     champion_diff: {
         [key: string]: ConfigChange;
     };
+    /**
+     * Chat Enabled
+     */
+    chat_enabled: boolean;
     /**
      * Cron
      */
@@ -853,6 +1570,452 @@ export type VoteCountsResponse = {
      */
     up: number;
 };
+
+export type ConfirmAdminChatActionData = {
+    body?: never;
+    path: {
+        /**
+         * Action Id
+         */
+        action_id: string;
+    };
+    query?: never;
+    url: '/admin/chat/actions/{action_id}/confirm';
+};
+
+export type ConfirmAdminChatActionErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+    /**
+     * The request conflicts with the current state.
+     */
+    409: ErrorResponse;
+    /**
+     * A required dependency is not ready.
+     */
+    503: ErrorResponse;
+};
+
+export type ConfirmAdminChatActionError = ConfirmAdminChatActionErrors[keyof ConfirmAdminChatActionErrors];
+
+export type ConfirmAdminChatActionResponses = {
+    /**
+     * Successful Response
+     */
+    200: OptimizationRunResponse;
+};
+
+export type ConfirmAdminChatActionResponse = ConfirmAdminChatActionResponses[keyof ConfirmAdminChatActionResponses];
+
+export type RejectAdminChatActionData = {
+    body?: never;
+    path: {
+        /**
+         * Action Id
+         */
+        action_id: string;
+    };
+    query?: never;
+    url: '/admin/chat/actions/{action_id}/reject';
+};
+
+export type RejectAdminChatActionErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+    /**
+     * The request conflicts with the current state.
+     */
+    409: ErrorResponse;
+};
+
+export type RejectAdminChatActionError = RejectAdminChatActionErrors[keyof RejectAdminChatActionErrors];
+
+export type RejectAdminChatActionResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatActionResponse;
+};
+
+export type RejectAdminChatActionResponse = RejectAdminChatActionResponses[keyof RejectAdminChatActionResponses];
+
+export type ListAdminChatAuditData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/admin/chat/audit';
+};
+
+export type ListAdminChatAuditErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+};
+
+export type ListAdminChatAuditError = ListAdminChatAuditErrors[keyof ListAdminChatAuditErrors];
+
+export type ListAdminChatAuditResponses = {
+    /**
+     * Response List Admin Chat Audit
+     *
+     * Successful Response
+     */
+    200: Array<ChatAuditResponse>;
+};
+
+export type ListAdminChatAuditResponse = ListAdminChatAuditResponses[keyof ListAdminChatAuditResponses];
+
+export type AdminChatCompletionData = {
+    body: ChatCompletionRequest;
+    path?: never;
+    query?: never;
+    url: '/admin/chat/completions';
+};
+
+export type AdminChatCompletionErrors = {
+    /**
+     * Invalid input.
+     */
+    400: ErrorResponse;
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * An upstream dependency answered with an error.
+     */
+    502: ErrorResponse;
+    /**
+     * A required dependency is not ready.
+     */
+    503: ErrorResponse;
+};
+
+export type AdminChatCompletionError = AdminChatCompletionErrors[keyof AdminChatCompletionErrors];
+
+export type AdminChatCompletionResponses = {
+    /**
+     * The AI SDK UI message stream for one turn.
+     */
+    200: string;
+};
+
+export type AdminChatCompletionResponse = AdminChatCompletionResponses[keyof AdminChatCompletionResponses];
+
+export type ListAdminChatThreadsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/admin/chat/threads';
+};
+
+export type ListAdminChatThreadsErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * A required dependency is not ready.
+     */
+    503: ErrorResponse;
+};
+
+export type ListAdminChatThreadsError = ListAdminChatThreadsErrors[keyof ListAdminChatThreadsErrors];
+
+export type ListAdminChatThreadsResponses = {
+    /**
+     * Response List Admin Chat Threads
+     *
+     * Successful Response
+     */
+    200: Array<ChatThreadSummaryResponse>;
+};
+
+export type ListAdminChatThreadsResponse = ListAdminChatThreadsResponses[keyof ListAdminChatThreadsResponses];
+
+export type CreateAdminChatThreadData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/admin/chat/threads';
+};
+
+export type CreateAdminChatThreadErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * A required dependency is not ready.
+     */
+    503: ErrorResponse;
+};
+
+export type CreateAdminChatThreadError = CreateAdminChatThreadErrors[keyof CreateAdminChatThreadErrors];
+
+export type CreateAdminChatThreadResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatThreadResponse;
+};
+
+export type CreateAdminChatThreadResponse = CreateAdminChatThreadResponses[keyof CreateAdminChatThreadResponses];
+
+export type DeleteAdminChatThreadData = {
+    body?: never;
+    path: {
+        /**
+         * Thread Id
+         */
+        thread_id: string;
+    };
+    query?: never;
+    url: '/admin/chat/threads/{thread_id}';
+};
+
+export type DeleteAdminChatThreadErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+};
+
+export type DeleteAdminChatThreadError = DeleteAdminChatThreadErrors[keyof DeleteAdminChatThreadErrors];
+
+export type DeleteAdminChatThreadResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type DeleteAdminChatThreadResponse = DeleteAdminChatThreadResponses[keyof DeleteAdminChatThreadResponses];
+
+export type GetAdminChatThreadData = {
+    body?: never;
+    path: {
+        /**
+         * Thread Id
+         */
+        thread_id: string;
+    };
+    query?: never;
+    url: '/admin/chat/threads/{thread_id}';
+};
+
+export type GetAdminChatThreadErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+    /**
+     * A required dependency is not ready.
+     */
+    503: ErrorResponse;
+};
+
+export type GetAdminChatThreadError = GetAdminChatThreadErrors[keyof GetAdminChatThreadErrors];
+
+export type GetAdminChatThreadResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatThreadDetailResponse;
+};
+
+export type GetAdminChatThreadResponse = GetAdminChatThreadResponses[keyof GetAdminChatThreadResponses];
+
+export type ListAdminChatThreadRunsData = {
+    body?: never;
+    path: {
+        /**
+         * Thread Id
+         */
+        thread_id: string;
+    };
+    query?: never;
+    url: '/admin/chat/threads/{thread_id}/runs';
+};
+
+export type ListAdminChatThreadRunsErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+    /**
+     * A required dependency is not ready.
+     */
+    503: ErrorResponse;
+};
+
+export type ListAdminChatThreadRunsError = ListAdminChatThreadRunsErrors[keyof ListAdminChatThreadRunsErrors];
+
+export type ListAdminChatThreadRunsResponses = {
+    /**
+     * Response List Admin Chat Thread Runs
+     *
+     * Successful Response
+     */
+    200: Array<ChatThreadRunResponse>;
+};
+
+export type ListAdminChatThreadRunsResponse = ListAdminChatThreadRunsResponses[keyof ListAdminChatThreadRunsResponses];
+
+export type LinkAdminChatThreadRunData = {
+    body?: never;
+    path: {
+        /**
+         * Thread Id
+         */
+        thread_id: string;
+        /**
+         * Run Id
+         */
+        run_id: string;
+    };
+    query?: never;
+    url: '/admin/chat/threads/{thread_id}/runs/{run_id}';
+};
+
+export type LinkAdminChatThreadRunErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+    /**
+     * A required dependency is not ready.
+     */
+    503: ErrorResponse;
+};
+
+export type LinkAdminChatThreadRunError = LinkAdminChatThreadRunErrors[keyof LinkAdminChatThreadRunErrors];
+
+export type LinkAdminChatThreadRunResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatThreadRunResponse;
+};
+
+export type LinkAdminChatThreadRunResponse = LinkAdminChatThreadRunResponses[keyof LinkAdminChatThreadRunResponses];
+
+export type ResumeAdminChatTurnData = {
+    body?: never;
+    path: {
+        /**
+         * Turn Id
+         */
+        turn_id: string;
+    };
+    query?: never;
+    url: '/admin/chat/turns/{turn_id}/stream';
+};
+
+export type ResumeAdminChatTurnErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+    /**
+     * A required dependency is not ready.
+     */
+    503: ErrorResponse;
+};
+
+export type ResumeAdminChatTurnError = ResumeAdminChatTurnErrors[keyof ResumeAdminChatTurnErrors];
+
+export type ResumeAdminChatTurnResponses = {
+    /**
+     * The AI SDK UI message stream, replayed and then tailed.
+     */
+    200: string;
+};
+
+export type ResumeAdminChatTurnResponse = ResumeAdminChatTurnResponses[keyof ResumeAdminChatTurnResponses];
 
 export type GetFeedbackSummaryData = {
     body?: never;
@@ -1106,6 +2269,48 @@ export type StartOptimizationRunResponses = {
 
 export type StartOptimizationRunResponse = StartOptimizationRunResponses[keyof StartOptimizationRunResponses];
 
+export type CancelOptimizationRunData = {
+    body?: never;
+    path: {
+        /**
+         * Run Id
+         */
+        run_id: string;
+    };
+    query?: never;
+    url: '/admin/optimization/runs/{run_id}/cancel';
+};
+
+export type CancelOptimizationRunErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * The signed-in user's role does not allow this action.
+     */
+    403: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+    /**
+     * The request conflicts with the current state.
+     */
+    409: ErrorResponse;
+};
+
+export type CancelOptimizationRunError = CancelOptimizationRunErrors[keyof CancelOptimizationRunErrors];
+
+export type CancelOptimizationRunResponses = {
+    /**
+     * Successful Response
+     */
+    200: OptimizationRunResponse;
+};
+
+export type CancelOptimizationRunResponse = CancelOptimizationRunResponses[keyof CancelOptimizationRunResponses];
+
 export type AskQuestionData = {
     body: QueryRequest;
     path?: never;
@@ -1138,6 +2343,310 @@ export type AskQuestionResponses = {
 };
 
 export type AskQuestionResponse = AskQuestionResponses[keyof AskQuestionResponses];
+
+export type AskChatCompletionData = {
+    body: AskChatCompletionRequest;
+    path?: never;
+    query?: never;
+    url: '/ask/chat/completions';
+};
+
+export type AskChatCompletionErrors = {
+    /**
+     * Invalid input.
+     */
+    400: ErrorResponse;
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+    /**
+     * The request conflicts with the current state.
+     */
+    409: ErrorResponse;
+    /**
+     * Too many requests; wait and try again.
+     */
+    429: ErrorResponse;
+    /**
+     * An upstream dependency answered with an error.
+     */
+    502: ErrorResponse;
+    /**
+     * A required dependency is not ready.
+     */
+    503: ErrorResponse;
+};
+
+export type AskChatCompletionError = AskChatCompletionErrors[keyof AskChatCompletionErrors];
+
+export type AskChatCompletionResponses = {
+    /**
+     * The AI SDK UI message stream for one turn.
+     */
+    200: string;
+};
+
+export type AskChatCompletionResponse = AskChatCompletionResponses[keyof AskChatCompletionResponses];
+
+export type ListAskChatThreadsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/ask/chat/threads';
+};
+
+export type ListAskChatThreadsErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+};
+
+export type ListAskChatThreadsError = ListAskChatThreadsErrors[keyof ListAskChatThreadsErrors];
+
+export type ListAskChatThreadsResponses = {
+    /**
+     * Response List Ask Chat Threads
+     *
+     * Successful Response
+     */
+    200: Array<AskChatThreadResponse>;
+};
+
+export type ListAskChatThreadsResponse = ListAskChatThreadsResponses[keyof ListAskChatThreadsResponses];
+
+export type CreateAskChatThreadData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/ask/chat/threads';
+};
+
+export type CreateAskChatThreadErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+};
+
+export type CreateAskChatThreadError = CreateAskChatThreadErrors[keyof CreateAskChatThreadErrors];
+
+export type CreateAskChatThreadResponses = {
+    /**
+     * Successful Response
+     */
+    201: AskChatThreadResponse;
+};
+
+export type CreateAskChatThreadResponse = CreateAskChatThreadResponses[keyof CreateAskChatThreadResponses];
+
+export type ImportAskChatSessionsData = {
+    body: AskChatImportRequest;
+    path?: never;
+    query?: never;
+    url: '/ask/chat/threads/import';
+};
+
+export type ImportAskChatSessionsErrors = {
+    /**
+     * Invalid input.
+     */
+    400: ErrorResponse;
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+};
+
+export type ImportAskChatSessionsError = ImportAskChatSessionsErrors[keyof ImportAskChatSessionsErrors];
+
+export type ImportAskChatSessionsResponses = {
+    /**
+     * Successful Response
+     */
+    200: AskChatImportResponse;
+};
+
+export type ImportAskChatSessionsResponse = ImportAskChatSessionsResponses[keyof ImportAskChatSessionsResponses];
+
+export type DeleteAskChatThreadData = {
+    body?: never;
+    path: {
+        /**
+         * Thread Id
+         */
+        thread_id: string;
+    };
+    query?: never;
+    url: '/ask/chat/threads/{thread_id}';
+};
+
+export type DeleteAskChatThreadErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+};
+
+export type DeleteAskChatThreadError = DeleteAskChatThreadErrors[keyof DeleteAskChatThreadErrors];
+
+export type DeleteAskChatThreadResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type DeleteAskChatThreadResponse = DeleteAskChatThreadResponses[keyof DeleteAskChatThreadResponses];
+
+export type GetAskChatThreadData = {
+    body?: never;
+    path: {
+        /**
+         * Thread Id
+         */
+        thread_id: string;
+    };
+    query?: never;
+    url: '/ask/chat/threads/{thread_id}';
+};
+
+export type GetAskChatThreadErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+};
+
+export type GetAskChatThreadError = GetAskChatThreadErrors[keyof GetAskChatThreadErrors];
+
+export type GetAskChatThreadResponses = {
+    /**
+     * Successful Response
+     */
+    200: AskChatThreadDetailResponse;
+};
+
+export type GetAskChatThreadResponse = GetAskChatThreadResponses[keyof GetAskChatThreadResponses];
+
+export type RenameAskChatThreadData = {
+    body: AskChatRenameRequest;
+    path: {
+        /**
+         * Thread Id
+         */
+        thread_id: string;
+    };
+    query?: never;
+    url: '/ask/chat/threads/{thread_id}';
+};
+
+export type RenameAskChatThreadErrors = {
+    /**
+     * Invalid input.
+     */
+    400: ErrorResponse;
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+};
+
+export type RenameAskChatThreadError = RenameAskChatThreadErrors[keyof RenameAskChatThreadErrors];
+
+export type RenameAskChatThreadResponses = {
+    /**
+     * Successful Response
+     */
+    200: AskChatThreadResponse;
+};
+
+export type RenameAskChatThreadResponse = RenameAskChatThreadResponses[keyof RenameAskChatThreadResponses];
+
+export type CancelAskChatTurnData = {
+    body?: never;
+    path: {
+        /**
+         * Turn Id
+         */
+        turn_id: string;
+    };
+    query?: never;
+    url: '/ask/chat/turns/{turn_id}/cancel';
+};
+
+export type CancelAskChatTurnErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+};
+
+export type CancelAskChatTurnError = CancelAskChatTurnErrors[keyof CancelAskChatTurnErrors];
+
+export type CancelAskChatTurnResponses = {
+    /**
+     * The turn was stopped, or had already ended.
+     */
+    204: void;
+};
+
+export type CancelAskChatTurnResponse = CancelAskChatTurnResponses[keyof CancelAskChatTurnResponses];
+
+export type ResumeAskChatTurnData = {
+    body?: never;
+    path: {
+        /**
+         * Turn Id
+         */
+        turn_id: string;
+    };
+    query?: never;
+    url: '/ask/chat/turns/{turn_id}/stream';
+};
+
+export type ResumeAskChatTurnErrors = {
+    /**
+     * No valid session.
+     */
+    401: ErrorResponse;
+    /**
+     * Unknown id.
+     */
+    404: ErrorResponse;
+};
+
+export type ResumeAskChatTurnError = ResumeAskChatTurnErrors[keyof ResumeAskChatTurnErrors];
+
+export type ResumeAskChatTurnResponses = {
+    /**
+     * The AI SDK UI message stream, replayed and then tailed.
+     */
+    200: string;
+};
+
+export type ResumeAskChatTurnResponse = ResumeAskChatTurnResponses[keyof ResumeAskChatTurnResponses];
 
 export type ListDocumentsData = {
     body?: never;

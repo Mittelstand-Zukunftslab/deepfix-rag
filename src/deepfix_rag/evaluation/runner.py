@@ -37,9 +37,10 @@ from deepfix_rag.config.schema import (
     DataLoaderConfig,
     GenerationMetricType,
     RAGConfig,
+    RetrievalBackend,
     RetrievalMetricType,
 )
-from deepfix_rag.config.settings import LOGGER, settings
+from deepfix_rag.config.settings import LOGGER, require_model, settings
 from deepfix_rag.data import DataLoader, QARecord, QAValidationError
 from deepfix_rag.evaluation.labels import (
     generation_metrics_for_record,
@@ -49,6 +50,7 @@ from deepfix_rag.evaluation.labels import (
     question_metrics,
 )
 from deepfix_rag.evaluation.llm import ProxyJudgeLLM
+from deepfix_rag.grounding import is_deflection
 from deepfix_rag.pipeline import RAGResult, RAGWorkflow, RetrievalResult
 
 _enc = tiktoken.get_encoding("cl100k_base")
@@ -56,24 +58,6 @@ _enc = tiktoken.get_encoding("cl100k_base")
 
 def count_tokens(text: str) -> int:
     return len(_enc.encode(text or ""))
-
-
-DEFLECTION_PHRASES = (
-    "i do not have enough information",
-    "i don't have enough information",
-    "not enough information",
-    "i cannot answer",
-    "the context does not provide",
-    "the provided text does not",
-    "not mentioned in the context",
-    "i am unable to answer",
-    "does not contain the answer to this question",
-)
-
-
-def is_deflection(answer: str) -> bool:
-    lowered = (answer or "").lower()
-    return any(phrase in lowered for phrase in DEFLECTION_PHRASES)
 
 
 def _apply_judged_only_metrics(
@@ -213,6 +197,10 @@ class EvaluationSummary:
     effective_backend: str | None = None
     configured_backend: str | None = None
     judge_failures: int = 0
+    # Expansion completions this run sent upstream and how many it replayed from
+    # the shared cache. Not gate metrics: they measure cost, not ranking.
+    expansion_llm_calls: int = 0
+    expansion_cache_hits: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         res: dict[str, Any] = {
@@ -227,6 +215,8 @@ class EvaluationSummary:
             "effective_backend": self.effective_backend,
             "configured_backend": self.configured_backend,
             "judge_failures": self.judge_failures,
+            "expansion_llm_calls": self.expansion_llm_calls,
+            "expansion_cache_hits": self.expansion_cache_hits,
         }
         res.update(self.metrics)
         res["rows"] = self.rows
@@ -427,7 +417,7 @@ class GenerationEvaluator:
     ) -> None:
         self.threshold = threshold
         self.judge = judge or ProxyJudgeLLM(
-            model=settings.LLM_JUDGE_MODEL,
+            model=require_model("LLM_JUDGE_MODEL"),
             api_base=settings.LLM_BASE_URL,
             api_key=settings.LLM_API_KEY,
         )
@@ -614,27 +604,75 @@ class EvaluationRunner:
         embed_model: Any = None,
         llm: Any = None,
         persist: bool = True,
+        index: Any = None,
+        expansion_cache: Any = None,
     ) -> None:
         self.config = config
         self.cutoff_k = config.eval.cutoff_k
         self.embed_model = embed_model
         self.llm = llm
         self.persist = persist
+        # One cache shared by every config a caller scores. A study or a compare
+        # sets it once, so a question is expanded once per requested count.
+        self.expansion_cache = expansion_cache
+        # A caller that scores several configs against one index (HPO) passes it
+        # in, so each run does not re-open LanceDB and rebuild the docstore. The
+        # runner never closes it: ownership stays with the caller.
+        self._preloaded_index = index
 
         self.retrieval_evaluator = retrieval_evaluator or RetrievalEvaluator(
             measures=config.eval.retrieval_metrics,
             cutoff_k=self.cutoff_k,
         )
-
-        if not config.retrieval_only:
-            self.generation_evaluator = generation_evaluator or GenerationEvaluator(
-                generation_metrics=config.eval.generation_metrics,
-                threshold=config.eval.threshold,
-            )
-        else:
-            self.generation_evaluator = None
+        # The judge is built on the first run that scores generation metrics, not
+        # here: `--retrieval-only` can override the config, and that path needs no
+        # judge, so LLM_JUDGE_MODEL must not be required for it.
+        self.generation_evaluator = generation_evaluator
 
         self.tracker = tracker or EvaluationTracker()
+
+    def _ensure_generation_evaluator(self) -> GenerationEvaluator | None:
+        """Build the judge when this run scores generation metrics.
+
+        ``--retrieval-only`` overrides the config after construction, and a
+        retrieval-only run needs no judge. Building it here keeps
+        ``LLM_JUDGE_MODEL`` required only when a generation metric will be scored.
+        """
+        if self.config.retrieval_only:
+            self.generation_evaluator = None
+            return None
+        if self.generation_evaluator is None:
+            self.generation_evaluator = GenerationEvaluator(
+                generation_metrics=self.config.eval.generation_metrics,
+                threshold=self.config.eval.threshold,
+            )
+        return self.generation_evaluator
+
+    def _require_query_expansion_llm(self) -> None:
+        """Fail before scoring when the config would call an LLM to expand a query.
+
+        Query expansion is the only retrieval-time LLM call. Checking it here
+        keeps every case from erroring one at a time, and keeps the error type
+        ``missing_model`` on the CLI boundary. A retrieval-only run with
+        ``retrieval.query_expansion_num <= 1`` needs no generation model.
+        """
+        expansion_backend = self.config.retrieval.backend in (
+            RetrievalBackend.HYBRID,
+            RetrievalBackend.MIXED,
+        )
+        if not expansion_backend or self.config.retrieval.query_expansion_num <= 1:
+            return
+        require_model("LLM_MODEL")
+
+    def _expansion_stats(self) -> dict[str, int]:
+        """Current expansion counters, or zeros when this run expands nothing."""
+        if self.expansion_cache is None:
+            return {"expansion_calls_delta": 0, "expansion_hits_delta": 0}
+        stats = self.expansion_cache.stats()
+        return {
+            "expansion_calls_delta": stats["expansion_llm_calls"],
+            "expansion_hits_delta": stats["expansion_cache_hits"],
+        }
 
     async def _execute_case(
         self,
@@ -739,6 +777,13 @@ class EvaluationRunner:
         if overrides:
             self.config = apply_mutation(self.config, overrides)
 
+        self._ensure_generation_evaluator()
+        self._require_query_expansion_llm()
+
+        # Snapshot the shared counters before scoring, so this run reports the
+        # completions it paid for rather than the whole study's total.
+        stats_before = self._expansion_stats()
+
         qa_pairs = resolve_eval_records(
             dataset_path,
             records,
@@ -757,13 +802,22 @@ class EvaluationRunner:
         LOGGER.info(
             f"Running evaluation with concurrency={concurrency_limit}, retrieval_only={self.config.retrieval_only}"
         )
-
         workflow = RAGWorkflow(
             config=self.config,
             embed_model=self.embed_model,
             llm=self.llm,
+            expansion_cache=self.expansion_cache,
         )
-        await workflow.run(ingest=True)
+        if self._preloaded_index is not None:
+            # Reuse the caller's index instead of re-opening LanceDB and
+            # rebuilding the BM25 docstore for every config that is scored.
+            workflow._index = self._preloaded_index
+        else:
+            await workflow.run(ingest=True)
+        # A caller that passed no cache still gets the one this workflow used,
+        # so the summary reports the completions this run actually paid for.
+        if self.expansion_cache is None:
+            self.expansion_cache = workflow.expansion_cache
 
         async def _run(qa: QARecord, i: int) -> CaseResult:
             async with semaphore:
@@ -859,6 +913,15 @@ class EvaluationRunner:
             else 0.0
         )
 
+        stats_after = self._expansion_stats()
+        cache_stats = {
+            "expansion_calls_delta": (
+                stats_after["expansion_calls_delta"] - stats_before["expansion_calls_delta"]
+            ),
+            "expansion_hits_delta": (
+                stats_after["expansion_hits_delta"] - stats_before["expansion_hits_delta"]
+            ),
+        }
         summary = EvaluationSummary(
             total=len(qa_pairs),
             scored=len(rows),
@@ -875,6 +938,8 @@ class EvaluationRunner:
             judge_failures=(
                 self.generation_evaluator.failures if self.generation_evaluator is not None else 0
             ),
+            expansion_llm_calls=cache_stats["expansion_calls_delta"],
+            expansion_cache_hits=cache_stats["expansion_hits_delta"],
         )
 
         run_params = {
@@ -893,6 +958,14 @@ class EvaluationRunner:
                 nested=nested,
                 config_yaml=self.config.to_yaml(),
             )
+
+        # Drop this run's retriever, reranker and per-query structures before the
+        # caller starts the next config. A preloaded index belongs to the caller,
+        # so only this workflow's reference is cleared; the objects themselves
+        # are collected on the caller's next gc, which HPO runs between trials.
+        workflow._index = None
+        cases = []
+        res_df = None
 
         return summary
 
@@ -913,6 +986,7 @@ async def run_evaluation(
     seed: int | None = None,
     tags: dict[str, str] | None = None,
     nested: bool = False,
+    expansion_cache: Any = None,
 ) -> EvaluationSummary:
     """Module-level façade orchestrating EvaluationRunner."""
     if config is None:
@@ -922,6 +996,7 @@ async def run_evaluation(
         embed_model=embed_model,
         llm=llm,
         persist=persist,
+        expansion_cache=expansion_cache,
     )
     return await runner.run(
         dataset_path=dataset_path,

@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
+import re
 import uuid
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -11,8 +13,94 @@ import pytest
 from typer.testing import CliRunner
 
 from deepfix_rag.config.schema import DataLoaderConfig, RAGConfig
+from deepfix_rag.config.settings import settings
 from deepfix_rag.pipeline import RAGWorkflow
 from tests.identity import IdentityIssuer
+
+# Fixture model ids. Tests never read the deployment model names, so the suite
+# behaves the same with and without a repository .env.
+FIXTURE_EMBEDDING_MODEL = "fixture/embedding-test"
+FIXTURE_RERANKER_MODEL = "fixture/reranker-test"
+FIXTURE_LLM_MODEL = "fixture/generation-test"
+FIXTURE_JUDGE_MODEL = "fixture/judge-test"
+FIXTURE_HERMES_MODEL = "fixture/hermes-test"
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _fixture_model_env() -> None:
+    """Fill in a model id only where the environment left one empty.
+
+    Model ids come from the environment in production, and no default is in the
+    package. CI has no ``.env``, so the ids are pinned here to keep the suite
+    reproducible. A developer's ``.env`` still wins, which matters for the
+    integration tests that call a live embedding endpoint.
+    """
+    defaults = {
+        "LLM_MODEL": FIXTURE_LLM_MODEL,
+        "LLM_JUDGE_MODEL": FIXTURE_JUDGE_MODEL,
+        "EMBEDDING_MODEL": FIXTURE_EMBEDDING_MODEL,
+        "COHERE_MODEL": FIXTURE_RERANKER_MODEL,
+        "HERMES_MODEL": FIXTURE_HERMES_MODEL,
+    }
+    previous = {name: getattr(settings, name) for name in defaults}
+    for name, value in defaults.items():
+        if not getattr(settings, name):
+            setattr(settings, name, value)
+    yield
+    for name, value in previous.items():
+        setattr(settings, name, value)
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Deselect ``network`` tests unless this run asked for them.
+
+    A command-line ``-m`` replaces the expression in ``addopts`` instead of
+    intersecting with it, so ``pytest -m cli`` also selected the twenty CLI cases
+    that call a live embedding or judge endpoint, and a combined selection such as
+    ``pytest -m "unit or cli"`` reached Hugging Face and OpenRouter until it was
+    killed for memory. The live tests stay reachable by naming ``network`` or
+    ``e2e`` in the expression, or by pointing at a file, which is how
+    ``tests/test_rustfs_prefix_iam.py`` documents itself.
+    """
+    if _asked_for_live_tests(config):
+        return
+    kept: list[pytest.Item] = []
+    live: list[pytest.Item] = []
+    for item in items:
+        (live if item.get_closest_marker("network") else kept).append(item)
+    if live:
+        config.hook.pytest_deselected(items=live)
+    items[:] = kept
+
+
+def _asked_for_live_tests(config: pytest.Config) -> bool:
+    """True when the run named ``network``/``e2e``, or asked for one file by path."""
+    expression = str(config.getoption("markexpr") or "")
+    without_negations = re.sub(r"not\s+\(?\s*(?:network|e2e)\s*\)?", "", expression)
+    if re.search(r"\b(?:network|e2e)\b", without_negations):
+        return True
+    return any("::" in argument or argument.endswith(".py") for argument in config.args)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _plain_help_output() -> None:
+    """Render `--help` without ANSI colour so the CLI contract tests can read it.
+
+    Typer draws help with Rich, which colorizes option names when it thinks the
+    terminal can show colour. Its highlighter splits a flag into separate spans:
+    ``--config`` comes out as ``ESC[1m-ESC[0mESC[1m-configESC[0m``, so the literal
+    string is never in ``stdout``. A developer's shell often has ``TERM=dumb``
+    and sees plain text, while a GitHub runner leaves ``TERM`` unset and gets the
+    split form, which is why six contract tests passed locally and failed in CI.
+    ``TERM=dumb`` is the one value Rich treats as no colour regardless.
+    """
+    previous = os.environ.get("TERM")
+    os.environ["TERM"] = "dumb"
+    yield
+    if previous is None:
+        os.environ.pop("TERM", None)
+    else:
+        os.environ["TERM"] = previous
 
 
 @pytest.fixture(scope="session")

@@ -1,377 +1,351 @@
-# DeepFix: Autonomous RAG Optimization Framework
-[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/release/python-3120/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Package Manager: uv](https://img.shields.io/badge/package%20manager-uv-green.svg)](https://github.com/astral-sh/uv)
-[![Vector DB: LanceDB](https://img.shields.io/badge/Vector%20DB-LanceDB-orange.svg)](https://lancedb.com/)
-[![Evaluation: DeepEval](https://img.shields.io/badge/Evaluation-DeepEval-purple.svg)](https://github.com/confident-ai/deepeval)
-[![Tracking: MLflow](https://img.shields.io/badge/Tracking-MLflow-blue.svg)](https://mlflow.org/)
+# DeepFix
 
-![DeepFix-RAG Cover](assets/cover.jpg)
+DeepFix answers questions over a company's own documents and keeps getting better at finding them. It is a RAG system for German SMEs built on [LlamaIndex](https://www.llamaindex.ai/) with a [LanceDB](https://lancedb.com/) vector store on [RustFS](https://rustfs.com/), wrapped in a product people can sign in to, plus an optimizer that tunes retrieval on their own feedback.
 
-**DeepFix** is an agentic framework engineered for autonomous diagnosis and hyperparameter optimization of Retrieval-Augmented Generation (RAG) pipelines. It decouples deterministic RAG system operations from agentic reasoning:
-1. **Deterministic Python CLI (`deepfix`)**: Scriptable, atomic subcommands (`dataset`, `index`, `eval`, `gate`, `mutate-config`, `diff-config`, `schema`, `run-diagnostic`, `export`) that execute pipeline tasks with structured JSON outputs and predictable exit codes.
-2. **Agent-Agnostic Skill Plugin**: Modular failure-remediation skills (`SKILL.md`) that guide long-running AI agents (such as Hermes, Claude, or Antigravity) to identify root causes and run remediation cycles autonomously.
-3. **MLflow Experiment Lineage**: Automatic tracking of config mutations, benchmark metrics, prompt artifacts, and evaluation deltas across optimization runs.
-Developed by **Mittelstand Zukunftslab & AI Service Center (AISC) — HPI**.
+[![DeepFix admin mode tour: Ask, Optimization, History and the Hermes chat](docs/media/deepfix-admin-tour-preview.gif)](docs/media/deepfix-admin-tour.mp4)
+
+The clip above is a 2 fps sample of the [104-second recording](docs/media/deepfix-admin-tour.mp4), every frame of which is captioned. GitHub does not play a committed MP4 inline, so that link downloads the file for your own player; the chapter list, the subtitle file, and the written guide sit in [Admin mode tour](#admin-mode-tour) below.
+
+The pipeline is deterministic: chunking, dense/BM25/hybrid retrieval, optional reranking, and synthesis are configured by one validated YAML file. Around it sit three things that are kept deliberately separate:
+
+1. **The `deepfix` CLI** — `dataset`, `index`, `eval`, `gate`, `hpo`, `mutate-config`, `diff-config`, `schema`, `run-diagnostic`. Scriptable, JSON on stdout, fixed exit codes.
+2. **Agent skills** — twelve `SKILL.md` procedures an agent reads to diagnose one failure mode and run one remediation round.
+3. **A product stack** — a FastAPI service, a TanStack Start web app with accounts and an admin section, a Hermes sandbox that runs optimization rounds, MLflow for lineage, and RustFS for indexes and run bundles.
+
+The optimizer is **Hermes**: one sandboxed agent run per round, inside a 40-turn budget, testing one hypothesis. Hermes proposes; `backend-api` scores holdout and decides.
+
+Developed by **Mittelstand Zukunftslab & AI Service Center (AISC) HPI**.
+
 ---
-## Architecture & Decoupled Workflow
-DeepFix separates the optimization loop into two clear layers:
+
+## What you get
+
+| Feature | What it does |
+| :--- | :--- |
+| **Search** | Dense, BM25, or hybrid retrieval over a shared corpus, with optional reranking and a relevance floor once reranking is on. |
+| **Ask** | A chat over the same corpus. Answers cite the passages they came from, each passage stays votable, and a grounding badge says whether the answer is backed by the corpus. [Streaming, multi-turn Ask chat is coming with PR #23](https://github.com/Mittelstand-Zukunftslab/deepfix-rag/pull/23). |
+| **Library** | Upload text, Markdown, and PDF files (20 MB each) into the shared workspace corpus. |
+| **History** | Every search and question from the team, with the answer returned, the passages shown, and the votes given. Filterable by person, type, and feedback. |
+| **Optimization** | The nightly schedule, the current champion config and its diff, recent runs with their dev and holdout deltas, and *Run now*. |
+| **Hermes chat** | An admin-only assistant that reads this server's schedule, champion, and runs, and can propose a run as an action card. Nothing starts until an admin confirms it. |
+| **`deepfix` CLI** | The same domain layer, scriptable: ingest, index, score, gate, sweep hyperparameters, mutate a config. |
+
+Accounts and roles live in the web app (Better Auth, `member` and `admin`). Admin pages and admin routes refuse a member with 403, in the UI and again in the API.
+
+---
+
+## Admin mode tour
+
+A 104-second recording of the live admin experience: Ask, Optimization, History, and the Hermes chat, in that order. Captions are burned in at the bottom, and the same cues ship as a subtitle file.
+
+**[Watch the full recording (MP4, 104 s)](docs/media/deepfix-admin-tour.mp4)** · **[Preview GIF](docs/media/deepfix-admin-tour-preview.gif)** · **[Subtitles](docs/media/deepfix-admin-tour.srt)**
+
+The preview at the top of this page is the same recording sampled at 2 fps and scaled to 768 px wide, so it loads as an image everywhere; the MP4 is the readable copy, with the full frame and the captions at their original size.
+
+| Time | Segment |
+| --- | :--- |
+| 00:00.0 | DeepFix Admin mode tour |
+| 00:02.5 | Ask chat: ask a question in a new thread |
+| 00:15.0 | Answers stream in with citations, sources and a grounding badge |
+| 00:31.5 | Optimization: nightly schedule, current champion config and recent runs |
+| 00:41.5 | History: every search and answer, with passages shown and feedback |
+| 00:59.0 | History filter: only interactions that received feedback |
+| 01:07.0 | Admin chat: talk to Hermes, the optimization agent |
+| 01:19.0 | Hermes summarizes runs; any action it proposes waits for your Confirm |
+| 01:35.5 | Back on the Optimization page |
+
+The recording was made from a stack running the Ask chat from PR #23, so that segment shows the streaming, multi-turn chat described below. [`docs/admin-mode.md`](docs/admin-mode.md) is the written guide to the same features, with stills taken from this recording.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    browser["Browser"] -->|HTTPS| web["web<br/>TanStack Start + Better Auth"]
+    web -->|"/api proxy<br/>Ed25519 identity token"| api["backend-api<br/>FastAPI"]
+    api --> data["product.db<br/>+ workspace volume"]
+    api --> s3["rustfs<br/>S3 bundles"]
+    api --> mflow["mlflow"]
+    api -->|"POST /v1/runs"| hermes["hermes<br/>optimizer"]
+    hermes --> s3
+    hermes --> mflow
+    api -.->|"model calls"| llm["OpenRouter"]
 ```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                      AGENTIC LAYER (Hermes / LLM)                       │
-│  - Reads modular SKILL.md guides (chunking, reranking, deflection, etc.) │
-│  - Analyzes diagnostic failure categories & formulates hypotheses       │
-│  - Issues deterministic CLI tool calls against `deepfix`                │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     │  CLI Tool Calls (stdout / JSON)
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│                     DETERMINISTIC CLI TIER (`deepfix`)                  │
-│                                                                         │
-│   deepfix dataset load  ──▶  data/datasets/<benchmark>/<split>          │
-│   deepfix index         ──▶  LanceDB Tables (Hybrid/Dense/Lexical)      │
-│   deepfix eval          ──▶  DeepEval (Faithfulness, Precision, Refusal)│
-│   deepfix mutate-config ──▶  Validated YAML configs (Pydantic Schema)   │
-│   deepfix diff-config   ──▶  Parametric Delta Output                    │
-└────────────────────────────────────┬────────────────────────────────────┘
-                                     │  Traces, Metrics & Artifacts
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│                           MLflow Tracking                               │
-│  - Benchmark metrics (Contextual Precision, Faithfulness, Correctness)  │
-│  - Configuration history, prompt templates, and run lineage             │
-└─────────────────────────────────────────────────────────────────────────┘
-```
+
+Only `web` is reachable from a browser. It signs the user in with Better Auth, then proxies every other `/api/*` call to `backend-api` with a short-lived Ed25519 identity token, so the API trusts the web app's session without holding a cookie itself.
+
+`backend-api` owns the state: SQLite `product.db`, the workspace volume that holds the corpus, the indexes, `configs/champion.yaml`, and `runs/`, plus the object store and the tracker. It starts a round by posting to `hermes` and then polls the gateway's event stream, so the sandbox never holds the promotion decision. `hermes` writes its run bundle and its spans to `rustfs` and `mlflow` under keys scoped to `optimization/runs/*`, and both it and the API call OpenRouter for generation, judging, embeddings, and rerank.
+
+| Service | Role | Host port |
+| :--- | :--- | :--- |
+| `web` (container `deepfix-web`) | TanStack Start app on 8080. Owns sign-in and sessions with Better Auth; proxies every other `/api/*` call to FastAPI with a short-lived identity token. Admin section at `/admin`. | none; Traefik proxies to `8080` |
+| `backend-api` (container `deepfix-api`) | FastAPI product API on 8000: documents, index, retrieval, ask, feedback, history, the optimization job API, the admin Hermes chat routes, and the scheduler. One uvicorn worker, because SQLite, the index writer, and the APScheduler instance assume one process. | none; Traefik proxies to `8000` |
+| `hermes` | The optimization sandbox. Its API server takes one run at a time and streams step events. A second, standalone chat profile can be started on `8643`. No Docker socket, no dashboard. | none |
+| `mlflow` | Experiment tracking and the trace sink for `eval` and for the Hermes agent. It has no authentication of its own, so a Traefik router with a basic-auth middleware is the only way in. | none |
+| `rustfs` | S3-compatible object store: the index cache and the per-run bundles under `optimization/runs/<run_id>/`. | none |
+| `diagnostic-agent` | Optional DeepFix analysis server (`deepfix-server`), used only by `deepfix run-diagnostic`. | 8844 |
+| `memgraph`, `falkordb` | Optional graph stores for the manual `graph` backend, from `compose.graphdb.yml`. The promotion gate rejects `graph` and `mixed`. | 7687, 6379 |
+
+`docker-compose.yml` includes `compose.hermes.yml`, which defines `hermes`, and `compose.graphdb.yml`, which defines the two graph stores. Drop the graph include where graph retrieval is not used.
+
+### Models
+
+Every model id is deployment configuration read from the environment. No model id has a default in the package: an empty value fails at the point of use and names the variable.
+
+| Purpose | Variable | Default in `example.env` |
+| :--- | :--- | :--- |
+| Answer generation and query expansion | `LLM_MODEL` | `qwen/qwen3.8-flash` |
+| DeepEval judge | `LLM_JUDGE_MODEL` | `z-ai/glm-5.3-flash` |
+| Hermes optimization agent | `HERMES_MODEL` | `deepseek/deepseek-v4.1-flash-1017` |
+| Admin chat | `HERMES_CHAT_MODEL` | unset, falls back to `HERMES_MODEL` |
+| Embeddings | `EMBEDDING_MODEL` | `perplexity/pplx-embed-v1-4b` |
+| Reranker | `COHERE_MODEL` | `cohere/rerank-4-fast` |
+
+Each row is read from the environment and reaches its own endpoint, so the endpoint is a variable rather than a column: generation and the judge use `LLM_BASE_URL`, embeddings use `EMBEDDING_BASE_URL`, the reranker posts to `<COHERE_BASE_URL>/rerank`, and `HERMES_MODEL_BASE_URL` is an optional override for the agent (unset means OpenRouter).
+
+`embedding.model`, `rerank.model`, and `generation.model` are not config keys; `deepfix mutate-config` rejects them. The reranker is DeepFix's own HTTP client for OpenRouter's rerank API, authorized by `OPENROUTER_API_KEY`; the native Cohere `/v2/rerank` path is never called, and `COHERE_API_KEY` is only a fallback the client reads when `OPENROUTER_API_KEY` is empty. `rerank.min_relevance_score` (default `0.3`) is the relevance floor applied while reranking is on: a passage below it is dropped before generation and before display. With rerank off nothing is filtered by score, because the retriever's own scale is different.
+
+### Repository layout
+
+- `.agents/skills/` — the twelve agent skills; `optimization-loop/` is the entry point.
+- `configs/` — RAG and HPO configuration, described in `configs/README.md`.
+- `docker/hermes/` — sandbox image, boot script, CLI shim, run-tag plugin.
+- `docs/` — admin guide, deployment notes, runbooks, and the tour media.
+- `plugins/deepfix-rag/` — plugin manifest: the twelve skills and their aliases.
+- `src/deepfix_rag/` — the domain layer: `pipeline.py` (the LlamaIndex Workflow),
+  `indexing.py` (blue-green builds), `promotion.py` (scores, gate, champion),
+  `optimization.py` (run rows, Hermes supervision), `optimization_schedule.py`,
+  `admin_chat.py`, `data.py`, `documents.py`, `feedback.py`, `run_bundle.py`.
+  - `api/` — FastAPI app, routes, schemas, identity, chat relay.
+  - `cli/` — Typer subcommands and the exit-code helpers.
+  - `config/` — Pydantic schema, settings, mutator, HPO space.
+  - `diagnostics/` — failure-analysis client for `deepfix-server`.
+  - `evaluation/` — DeepEval runner, judge, MLflow tracker.
+- `tasks/` — PRDs, stories, plans, and implementation notes.
+- `tests/` — pytest suite; markers are registered in `pyproject.toml`.
+- `web/` — the TanStack Start product UI (Bun, TypeScript).
+- `compose.hermes.yml` — the `hermes` service.
+- `compose.graphdb.yml` — optional `memgraph` and `falkordb` services.
+- `docker-compose.yml` — `web`, `backend-api`, `mlflow`, `rustfs`, `diagnostic-agent`.
+- `example.env` — environment template; copy it to `.env`.
+
 ---
-## Feature Matrix & Implementation Status
-| Feature / Subcommand | Status | Description |
-| :--- | :---: | :--- |
-| `deepfix dataset load` | `[Ready]` | Ingests benchmark datasets (Bundestag, Legal RAG Bench, local files) into standardized JSON Lines format. |
-| `deepfix index` | `[Ready]` | Builds vector & lexical tables in LanceDB with Octen-8B / Qwen embeddings. |
-| `deepfix eval` | `[Ready]` | Runs DeepEval scoring; supports `--compare` for automatic delta metrics and `--no-mlflow` for offline runs. |
-| `deepfix gate` | `[Ready]` | Decides keep or revert from paired per-query compare results and a seeded bootstrap interval. |
-| `deepfix schema` | `[Ready]` | Prints the RAGConfig schema, including the index-time keys. |
-| `deepfix mutate-config` | `[Ready]` | Validates dot-notation parameter overrides against Pydantic schema and outputs updated YAML. Unknown keys exit 1. |
-| `deepfix diff-config` | `[Ready]` | Computes structural and hyperparameter diffs between two YAML configurations. |
-| `deepfix hpo` | `[Ready]` | Executes multi-paradigm hyperparameter optimization (dense, hybrid, graph) using Optuna. |
-| `deepfix run-diagnostic` | `[In Progress]` | Categorizes failure modes (retrieval vs. ranking vs. grounding vs. entity). |
-| `deepfix export` | `[In Progress]` | Packages best configuration with evaluation lineage into standalone deployment bundles. |
-| **Autonomous Agent Loop** | `[In Progress]` | Multi-cycle closed-loop optimization executed by Hermes via `SKILL.md` plugins. |
----
-## Supported Benchmark Matrix
-DeepFix targets complex, domain-specific legal and parliamentary RAG benchmarks implemented in `src/deepfix_rag/data.py`:
-| Benchmark | Preset / Alias | Domain / Task | Failure Focus | Split / Subsets | Source / Repository |
-| :--- | :--- | :--- | :--- | :---: | :--- |
-| **Bundestag Parliamentary Benchmark** | `bundestag-qa`<br>`bundestag-corpus` | German parliamentary debates & legislative inquiry QA (DIP) | Domain terminology, multi-document aggregation, legislative context | `train` | `wirthual/dip-bundestag` (corpus)<br>`wirthual/dip-bundestag-qa` (QA) |
-| **Legal RAG Bench** | `legal-rag-bench` | Complex statutory analysis & legal QA (US statutes, regulatory code, footnotes) | Decomposes retrieval misses vs. reasoning failures vs. hallucinations | `test`<br>(`corpus` / `qa`) | `isaacus/legal-rag-bench` |
-| **Custom / Local Benchmarks** | `<path.jsonl>`<br>`<dir_path>` | Arbitrary domain corpora and evaluation QA pairs | Custom evaluation & domain-specific failure mode diagnostics | Flexible | Local JSON / JSONL files or directory (`LocalFileLoader`) |
----
-## Installation & Prerequisites
-### Prerequisites
-- **Python**: `~=3.12.0`
-- **Package Manager**: [uv](https://github.com/astral-sh/uv) (recommended) or standard `pip`
-### Setup
+
+## Quick start
+
+Two paths. **Path A** runs the product stack in Docker and needs nothing but Docker. **Path B** runs the API and the web app from source, for working on the code. Both start from a fresh clone of `main`.
+
+Prerequisites for either path:
+
+- Docker Engine with Compose v2 (`docker compose version`).
+- `git`.
+- For Path B: **Python 3.12**, [uv](https://docs.astral.sh/uv/), and **Bun**.
+- **Node 22.20+** only if you want `npx` to install the skills.
+- A JDK is optional: `pyterrier`'s `pt.Evaluate` path, which DeepFix uses, runs without a JVM.
+
+<!-- quickstart:clone -->
 ```bash
-# 1. Clone repository
 git clone https://github.com/Mittelstand-Zukunftslab/deepfix-rag.git
 cd deepfix-rag
-# 2. Create environment & install dependencies with uv
-uv sync
-# 3. Activate the virtual environment
-# On Windows (PowerShell):
-.venv\Scripts\Activate.ps1
-# On Linux / macOS:
-source .venv/bin/activate
-```
-Alternatively, use the provided `Makefile`:
-```bash
-make create_environment
-make requirements
-```
-
-### Install the DeepFix Diagnostic Server
-
-`deepfix run-diagnostic` delegates agentic failure analysis to the separate [DeepFix diagnostic server](https://github.com/delcaux-labs/deepfix/tree/main/packages/deepfix-server). Install its `deepfix-server` command in an isolated environment with [`uv tool install`](https://docs.astral.sh/uv/guides/tools/#installing-tools):
-
-```bash
-uv tool install "git+https://github.com/delcaux-labs/deepfix.git#subdirectory=packages/deepfix-server"
-deepfix-server version
-```
-
-If the executable is not available in a new terminal, add uv's tool directory to your shell's `PATH`, then restart the terminal:
-
-```bash
-uv tool update-shell
-```
-
-Configure the server's model providers before launching it. The server reads these variables from the process environment or from a `.env` file in the directory where it is launched. The server CLI does not currently accept an env-file option, so either launch it from the directory containing that `.env` file or export the variables in the shell first:
-
-```dotenv
-DEEPFIX_LLM_API_KEY=
-DEEPFIX_LLM_BASE_URL=https://openrouter.ai/api/v1
-DEEPFIX_LLM_MODEL_NAME=qwen/qwen3.8-flash
-DEEPFIX_LLM_TEMPERATURE=0.7
-DEEPFIX_LLM_MAX_TOKENS=8000
-DEEPFIX_LLM_CACHE=1
-DEEPFIX_LLM_TRACK_USAGE=1
-# LiteLLM reads this flag. Claude Haiku 5.5 allows only temperature=1.
-LITELLM_DROP_PARAMS=1
-
-DEEPFIX_SEARCH_PROVIDER="duckduckgo"
-
-NUM_REASONING_CHAINS=1
-
-DEEPFIX_SERVER_DATABASE_URL=sqlite:///./deepfix_server.db
-
-MLFLOW_TRACKING_URI=
-MLFLOW_EXP_NAME=Deepfix-server
-```
-
-```bash
-deepfix-server launch -host 0.0.0.0 -port 8844
-```
-
-For reproducible deployments, pin the installation to a release tag or commit:
-
-```bash
-uv tool install "git+https://github.com/delcaux-labs/deepfix.git#subdirectory=packages/deepfix-server"
-```
-
-Manage the installed tool with:
-
-```bash
-uv tool upgrade deepfix-server
-uv tool uninstall deepfix-server
-```
-
-### Run MLflow Tracking Server Locally (`uvx`)
-
-DeepFix tracks evaluation metrics, run configurations, prompt artifacts, and comparison deltas in MLflow. If you want to run a local MLflow tracking server without Docker or installing MLflow into your virtual environment, run it on-demand with [`uvx`](https://docs.astral.sh/uv/guides/tools/#running-tools):
-
-```bash
-uvx mlflow server --host 127.0.0.1 --port 5000
-```
-
-To persist runs and experiment artifacts in a local SQLite database across restarts:
-
-```bash
-uvx mlflow server \
-  --backend-store-uri sqlite:///mlflow.db \
-  --default-artifact-root ./mlruns \
-  --host 127.0.0.1 \
-  --port 5000
-```
-
-Once the server is running, the MLflow dashboard is available at `http://127.0.0.1:5000`. Point your tracking URI in `.env` to the local instance:
-
-```dotenv
-MLFLOW_TRACKING_URI=http://127.0.0.1:5000
-```
-
----
-## Environment Configuration (`.env`)
-DeepFix uses a `.env` file in the project root for MLflow tracking, the diagnostic server, model endpoints, S3 storage, graph databases, and the Hermes agent.
-Copy the template and fill in your credentials:
-```bash
 cp example.env .env
 ```
-```dotenv
-# ------------------------------------------------------------------------------
-# MLflow Tracking & Experiment Configuration
-# ------------------------------------------------------------------------------
-MLFLOW_TRACKING_URI=https://mlflow.mittelstand-zukunftslab.de
-MLFLOW_DEV_RAG_EXPERIMENT=dev_rag_experiment
-MLFLOW_ENABLE_ASYNC_TRACE_LOGGING=true
+<!-- /quickstart:clone -->
 
-DEEPFIX_SERVER_URL=https://deepfix-server.mittelstand-zukunftslab.de
-DEEPFIX_API_KEY=
+### The four keys to set before the first start
 
-# ------------------------------------------------------------------------------
-# LLM Inference Configuration
-# ------------------------------------------------------------------------------
-LLM_BASE_URL=https://api.aisc.hpi.de/v1
-LLM_API_KEY=
-LLM_MODEL=qwen3-8-27b
-LLM_JUDGE_MODEL=gpt-oss-120b
-# Drop sampling params the provider rejects (Claude Haiku 5.5 allows only temperature=1).
-DEEPFIX_LLM_DROP_PARAMS=1
+Three of these block Compose outright: it interpolates every service, so a missing value fails even when you start only `web`. The fourth, `BETTER_AUTH_SECRET`, lets the stack start but makes every sign-in fail. `example.env` ships all four empty.
 
-# S3-compatible storage
-S3_ENDPOINT_URL=https://hpi-s3.mittelstand-zukunftslab.de
-S3_URI=s3://deepfix-index/dev
-S3_REGION=us-east-1
-S3_ACCESS_KEY_ID=
-S3_SECRET_ACCESS_KEY=
+| Key | Why it must be set | Generate |
+| :--- | :--- | :--- |
+| `API_SERVER_KEY` | Bearer between the API and Hermes. At least 16 characters; placeholders are rejected. | `openssl rand -hex 32` |
+| `HERMES_S3_ACCESS_KEY_ID` | The `hermes-optimizer` key. The sandbox refuses a root key or a placeholder. | any non-placeholder value locally |
+| `HERMES_S3_SECRET_ACCESS_KEY` | Matching secret for the above. | any non-placeholder value locally |
+| `BETTER_AUTH_SECRET` | Better Auth signing secret. Empty makes every `/api/auth/*` call answer 500. Set it once and keep it: changing it invalidates existing sessions. | `openssl rand -base64 32` |
 
-HF_TOKEN=
+Fill them in place:
 
-# ------------------------------------------------------------------------------
-# Embedding Model Configuration
-# ------------------------------------------------------------------------------
-EMBEDDING_BASE_URL=https://api.aisc.hpi.de/v1
-EMBEDDING_API_KEY=
-EMBEDDING_MODEL=octen-embedding-8b
-
-# ------------------------------------------------------------------------------
-# Reranker Configuration (Cohere-compatible API)
-# ------------------------------------------------------------------------------
-COHERE_BASE_URL=https://api.aisc.hpi.de
-COHERE_API_KEY=
-COHERE_MODEL=qwen3-reranker-4b
-
-# ------------------------------------------------------------------------------
-# Memgraph Graph Database
-# ------------------------------------------------------------------------------
-MEMGRAPH_URL=bolt://localhost:7687
-MEMGRAPH_USERNAME=neo4j
-MEMGRAPH_PASSWORD=neo4j
-
-# ------------------------------------------------------------------------------
-# FalkorDB Graph Database
-# ------------------------------------------------------------------------------
-FALKORDB_HOST=localhost
-FALKORDB_PORT=6379
-FALKORDB_USERNAME=
-FALKORDB_PASSWORD=
-FALKORDB_DATABASE=my_knowledge_graph
-
-# ------------------------------------------------------------------------------
-# Hermes Agent
-# ------------------------------------------------------------------------------
-HERMES_DASHBOARD=
-HERMES_DASHBOARD_BASIC_AUTH_USERNAME=
-HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=
-HERMES_DASHBOARD_BASIC_AUTH_SECRET=
-API_SERVER_ENABLED=
-API_SERVER_HOST=
-API_SERVER_KEY=
-
-# ------------------------------------------------------------------------------
-# MLflow Server (docker compose)
-# The tracking client above still uses MLFLOW_TRACKING_URI.
-# Point that URI at http://localhost:5000 to use this local server.
-MLFLOW_ALLOWED_HOSTS=localhost,127.0.0.1
-MLFLOW_CORS_ALLOWED_ORIGINS=http://localhost:5000
-# Optional overrides. MLflow 3.x matches Host exactly (include hostname:port).
-MLFLOW_SERVER_ALLOWED_HOSTS=hermes,openhands,localhost,diagnostic-agent,mlflow,mlflow:5000,localhost:5000,127.0.0.1,127.0.0.1:5000,backend-api,deepfix-mlflow.mittelstand-zukunftslab.de
-MLFLOW_SERVER_CORS_ALLOWED_ORIGINS=http://hermes,http://openhands,http://localhost,http://diagnostic-agent,http://mlflow:5000,http://backend-api:8000,https://deepfix-mlflow.mittelstand-zukunftslab.de
+<!-- quickstart:keys -->
+```bash
+sed -i.bak \
+  -e "s|^API_SERVER_KEY=.*|API_SERVER_KEY=$(openssl rand -hex 32)|" \
+  -e "s|^HERMES_S3_ACCESS_KEY_ID=.*|HERMES_S3_ACCESS_KEY_ID=local-dev-hermes-key|" \
+  -e "s|^HERMES_S3_SECRET_ACCESS_KEY=.*|HERMES_S3_SECRET_ACCESS_KEY=local-dev-hermes-secret|" \
+  -e "s|^BETTER_AUTH_SECRET=.*|BETTER_AUTH_SECRET=$(openssl rand -base64 32)|" \
+  .env && rm .env.bak
 ```
----
-## Quickstart: Step-by-Step Optimization Walkthrough
-Here is an end-to-end scenario demonstrating how DeepFix loads data, indexes passages, computes baselines, mutates parameters, and compares improvements.
-### 1. Ingest Benchmark Dataset
-Fetch the benchmark dataset (e.g. `bundestag-qa`):
+<!-- /quickstart:keys -->
+
+To get real answers rather than configuration errors, also set the model keys you have: `LLM_API_KEY` and `EMBEDDING_API_KEY` (OpenRouter by default, per `LLM_BASE_URL` and `EMBEDDING_BASE_URL`), and `OPENROUTER_API_KEY` for reranking and the sandbox. `example.env` carries the model ids. Model ids are deployment configuration: an empty one fails at the point of use and names the variable. `MLFLOW_BASIC_AUTH_USERS` is only needed by the MLflow router, and empty fails closed.
+
+### Path A: the full stack in Compose
+
+The Compose file publishes no host port for `web`, `backend-api`, `mlflow`, or `rustfs`: in a deployment, Traefik routes to them. Locally, two things are needed — the external network the `mlflow` router joins, and a loopback-only port so a browser can reach the app:
+
+<!-- quickstart:network-and-ports -->
+```bash
+# `dokploy-network` is external, so it has to exist first. Re-running is safe.
+docker network inspect dokploy-network >/dev/null 2>&1 || docker network create dokploy-network
+
+cat > docker-compose.local.yml <<'YAML'
+services:
+  web:
+    ports: ["127.0.0.1:8080:8080"]
+  backend-api:
+    ports: ["127.0.0.1:8000:8000"]
+  mlflow:
+    ports: ["127.0.0.1:5000:5000"]
+YAML
+```
+<!-- /quickstart:network-and-ports -->
+
+Keep that file out of git; loopback-only, never a bare `8080:8080`. Then start the five core services — `rustfs`, `mlflow`, `backend-api`, `hermes`, and `web` — and not the optional graph stores:
+
+<!-- quickstart:up -->
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build \
+  rustfs mlflow backend-api hermes web
+```
+<!-- /quickstart:up -->
+
+| What | Where | Notes |
+| :--- | :--- | :--- |
+| Web app | <http://localhost:8080> | Sign in at `/sign-in`, register at `/register`. The admin section is `/admin`. |
+| API | <http://localhost:8000/health>, docs at `/docs` | The browser normally reaches it through the web app's `/api/*` proxy. |
+| MLflow | <http://localhost:5000> | UI and tracking API. No basic auth locally unless you set a router host. |
+| Hermes | none | Internal on `8642`. Check it with `docker compose exec backend-api curl -s http://hermes:8642/health`. |
+
+The first admin is created from an account, because registration only ever creates `member` and the Compose stack keeps its users in the `web_auth` volume rather than in `~/.deepfix`:
+
+```bash
+# 1. Register any account at http://localhost:8080/register, then promote it:
+EMAIL=you@example.com
+docker compose -f docker-compose.yml -f docker-compose.local.yml exec -w /app/.output/server web \
+  node -e "const D=require('better-sqlite3');const db=new D('/data/auth.db');const r=db.prepare('update user set role=? where email=?').run('admin',process.argv[1]);console.log(r.changes?'promoted':'no such user')" "$EMAIL"
+```
+
+Sign out and back in after promoting, so the browser holds a token that says `admin`. Then leave `BETTER_AUTH_SECRET` alone: changing it while accounts exist breaks token minting for those sessions. (`web/scripts/create-admin.ts` writes the dev-server database `~/.deepfix/web/auth.db`; it does not reach the Compose volume.)
+
+Stop it, keeping your data and index:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml down
+# add -v to delete the volumes too: auth users, product.db, the index, MLflow runs
+```
+
+Plain `docker compose up -d` also starts the optional `diagnostic-agent` (publishing `8844`) and the `memgraph` / `falkordb` graph stores (`7687`, `6379`), which pull several GB and collide with anything already on those ports. That is why the command above names the five core services instead.
+
+Index builds and search stay inside the `api_data` workspace volume. RustFS holds optimization run bundles and serves an `S3_URI` index when one is copied from `s3://`, so a local index and search do not need a bucket or any object-store setup.
+
+### Path B: the dev servers
+
+Run the API and the web app from source. The Compose stack cannot do this for you locally, because it publishes no host ports.
+
+```bash
+uv sync                      # creates .venv from uv.lock
+source .venv/bin/activate
+
+uv run --env-file .env uvicorn deepfix_rag.api.app:app --reload --port 8000
+```
+
+The API needs no other setup: `GET /health` answers, and its first start seeds `configs/champion.yaml` and an empty product database under `~/.deepfix/`.
+
+In a second shell:
+
+```bash
+cd web
+cp .env.example .env.local               # then set BETTER_AUTH_SECRET, same value as in .env
+bun install
+bun run dev                              # http://localhost:8080
+```
+
+`WEB_ORIGIN` in `.env` must equal `BETTER_AUTH_URL` in `web/.env.local` — it is the identity token's issuer and audience — and the API fetches the signing keys from `WEB_ORIGIN/api/auth/jwks`. `web/.env.example` already points `API_INTERNAL_URL` at the API on port 8000.
+
+The first admin here is one command, because `bun run dev` reads the same SQLite file the script writes. The password is read from stdin:
+
+```bash
+cd web && bun run auth:create-admin --email admin@example.com
+```
+
+### Troubleshooting
+
+| Symptom | Cause and fix |
+| :--- | :--- |
+| `network dokploy-network declared as external, but could not be found` | Run `docker network create dokploy-network` once. |
+| `required variable API_SERVER_KEY is missing a value` (or `HERMES_S3_*`) | Compose interpolates every service, even one you are not starting. Set the [four keys](#the-four-keys-to-set-before-the-first-start). |
+| Web app loads but every sign-in answers 500 `Sign-in is unavailable.` | `BETTER_AUTH_SECRET` is empty. Set it and `docker compose up -d web` again, or restart `bun run dev`. |
+| MLflow answers 403 `Invalid Host header - possible DNS rebinding attack detected` | MLflow 3.x matches `Host` exactly, and `127.0.0.1:5000` plus `localhost:5000` are already in `MLFLOW_SERVER_ALLOWED_HOSTS`. If you mapped a different port, add that `host:port` to the list in `.env` and recreate `mlflow`. |
+| MLflow login rejects every password (only when MLflow is reached through Traefik) | The bcrypt hash was not `$`-doubled. Generate with `htpasswd -nbB admin 'pass' \| sed -e 's/\$/\$\$/g'` and paste the output as-is. Compose re-interpolates it, so a single-`$` hash is corrupted. |
+| Admin pages still refuse the account you just promoted | The browser holds a session issued before the promotion. Sign out at `/sign-in` and back in. |
+| Sign-in works, then every `/api/*` call answers 502 `The API is unavailable.` | `BETTER_AUTH_SECRET` was changed while accounts already existed; existing sessions can no longer mint an identity token, and Better Auth answers 500 on `/api/auth/token`. Keep the secret stable, or reset the auth volume with `docker compose … down -v` and register again. |
+| Index rebuild fails with `Missing credentials … OPENAI_API_KEY` or `Invalid API key: this is not an OpenRouter API key` | `EMBEDDING_API_KEY` is empty or is not a key for `EMBEDDING_BASE_URL`. Set it, and `LLM_API_KEY` for search answers, then rebuild the index. |
+| `deepfix eval` fails with `error_type: stale_index` and `Could not resolve host: rustfs` | A host-run CLI cannot resolve Compose names. Pass a real `--index-dir`, or run the command inside the stack. |
+| Traefik hosts are `*.invalid` | Intentional fail-closed default: `DEEPFIX_WEB_HOST`, `DEEPFIX_API_HOST`, and `MLFLOW_PUBLIC_HOST` are unset. Set them only for a real deployment; locally use the port override above. |
+| Port `8844`, `7687`, or `6379` already in use | The optional `diagnostic-agent` or graph stores are already running elsewhere. Start the five core services by name. |
+
+### Install the CLI and the skills
+
+The package is not on PyPI:
+
+```bash
+uv tool install "git+https://github.com/Mittelstand-Zukunftslab/deepfix-rag.git"
+deepfix --help            # also installs deepfix-rag and deepfix-sync
+
+npx skills add Mittelstand-Zukunftslab/deepfix-rag -y    # the twelve skills into your agent
+```
+
+### One round by hand
+
 ```bash
 deepfix dataset load --name bundestag-qa --split train
-```
-Files are saved to `data/datasets/bundestag-qa/train/corpus.jsonl` and `qa.jsonl`.
-### 2. Build LanceDB Index
-Generate embeddings and build the LanceDB hybrid table:
-```bash
-deepfix index \
-  --dataset data/datasets/bundestag-qa/train/corpus.jsonl \
-  --config configs/default.yaml \
-  --index-dir data/indexes/bundestag_train \
-  --force
-```
-### 3. Run Baseline Evaluation
-Evaluate the baseline configuration using DeepEval metrics:
-```bash
-deepfix eval \
-  --dataset data/datasets/bundestag-qa/train/qa.jsonl \
-  --config configs/default.yaml \
-  --index-dir data/indexes/bundestag_train \
-  --limit 20
-```
-### 4. Mutate Hyperparameters
-Create a new candidate configuration by overriding parameters (e.g., increasing `retrieval.top_k` and tuning `retrieval.dense_weight`):
-```bash
-deepfix mutate-config \
-  --base configs/default.yaml \
-  --set retrieval.top_k=20 \
-  --set retrieval.dense_weight=0.7 \
-  --output configs/candidate_v1.yaml
-```
-Inspect the parameter diff:
-```bash
-deepfix diff-config configs/default.yaml configs/candidate_v1.yaml
-```
-### 5. Evaluate Candidate & Compare Delta
-Run evaluation with `--compare` to get side-by-side metric deltas:
-```bash
-deepfix eval \
-  --dataset data/datasets/bundestag-qa/train/qa.jsonl \
-  --config configs/candidate_v1.yaml \
-  --compare configs/default.yaml \
-  --index-dir data/indexes/bundestag_train \
-  --limit 20
-```
-Output includes `candidate`, `baseline`, and `delta`. Metric keys are unsuffixed names such as `faithfulness`, `context_precision`, `context_recall`, `answer_relevancy`, `contextual_relevancy`, `ndcg`, `recall`, `precision`, and `deflection_rate`. Compare runs also include `effective_backend`, `configured_backend`, `judge_failures`, and per-query `questions`. Decide keep or revert with:
+deepfix index --config configs/default.yaml \
+  --dataset data/processed/bundestag-qa/train/corpus.jsonl \
+  --index-dir data/indexes/bundestag_train --force
+deepfix eval --config configs/default.yaml \
+  --dataset data/processed/bundestag-qa/train/qa.jsonl \
+  --index-dir data/indexes/bundestag_train --limit 20
 
-```bash
-deepfix gate --compare compare.json --primary ndcg --json
+deepfix mutate-config --base configs/default.yaml \
+  --set rerank.enabled=true --set rerank.top_n=5 --set retrieval.top_k=20 \
+  --output /tmp/candidate_v1.yaml
+
+deepfix eval --config /tmp/candidate_v1.yaml --compare configs/default.yaml \
+  --dataset data/processed/bundestag-qa/train/qa.jsonl \
+  --index-dir data/indexes/bundestag_train \
+  --baseline-index-dir data/indexes/bundestag_train \
+  --limit 20 --json > /tmp/compare.json
+deepfix gate --compare /tmp/compare.json --primary ndcg --json
 ```
-### 6. Register Prompts in MLflow
-Register system and query prompts to MLflow:
-```bash
-python scripts/register_prompt.py
-```
+
+`eval` never builds an index: a missing `--index-dir` is filled from the config's own `s3://` index, and a local config with no index fails with `error_type` `stale_index` rather than silently scoring a fresh one. `gate` passes only when the paired primary delta clears `OPTIMIZATION_MIN_PRIMARY_DELTA`, the bootstrap interval lies above zero, no higher-is-better metric falls past `OPTIMIZATION_SECONDARY_TOLERANCE`, both sides scored every case, and neither side silently changed backend.
+
+### CLI reference
+
+Every subcommand accepts `--json`: the payload goes to stdout, logs and progress to stderr. Exit codes are `0` success, `1` validation error, `2` runtime error. `deepfix export` and `deepfix dataset generate-unanswerable` are declared but not implemented and always exit 2.
+
+| Command | What it does |
+| :--- | :--- |
+| `deepfix dataset load` | `--name <preset_or_hf_repo> [--split train] [--limit N] [--subset corpus\|qa] [--corpus-only] [--data-root <dir>]` |
+| `deepfix dataset list` | Lists locally ingested datasets and their split directories. |
+| `deepfix index` | `--config <yaml> [--dataset <corpus>] [--index-dir <dir_or_s3_uri>] [--force] [--if-changed]` |
+| `deepfix eval` | `--config <yaml> [--compare <yaml>] [--index-dir] [--baseline-index-dir] [--limit N] [--retrieval-only] [--max-error-rate F] [--seed N] [--no-mlflow]` |
+| `deepfix gate` | `--compare <compare.json> [--primary ndcg\|recall\|precision\|<generation metric>] [--min-delta F] [--secondary-tolerance F]` |
+| `deepfix mutate-config` | `--base <yaml> --set key.sub=value [--set ...] --output <yaml>` |
+| `deepfix diff-config` | `[config_a] [config_b]` or `--base <yaml> --compare <yaml>` |
+| `deepfix hpo` | `[--n-trials N] [--timeout S] [--run-dir <dir>] [--index-dir <dir>] [--retrieval-only] [--tune-chunking]` |
+| `deepfix schema` | Prints the schema version, the index-time keys, and the top-level fields. |
+| `deepfix run-diagnostic` | `[--dataset <d>] [--config <yaml>] [--server-url <url>] [--limit N]`. Needs a reachable analysis server. |
+
+`--retrieval-only` scores nDCG, recall, and precision and calls neither the generation model nor the judge. `--seed` with `--limit` draws a deterministic sample instead of taking the first rows. `deepfix hpo` defaults to `--config configs/hpo.yaml`; `configs/hpo_retrieval_small.yaml` is the shipped query-time space an optimization round uses — twelve trials on 20 seeded questions over `top_k` 10/20/50, rerank off or on with `top_n` 5 or 10, query expansion 1 to 3, and fusion modes `reciprocal_rerank`, `relative_score`, and `dist_based_score` (with dense weights 0.3/0.5/0.7 under the two that read them). `simple` and every chunking key are out of the space on purpose. A pruned duplicate parameter set does not shorten the budget, and a trial in which every case errored is recorded `FAIL` rather than scored `0.0`.
+
 ---
-## CLI Command Reference
-All subcommands support `--json` for headless automation by LLM agents. `deepfix export` is not implemented and always exits 2.
-### `deepfix dataset load`
-Download and format benchmark datasets into canonical JSON Lines format.
-```bash
-deepfix dataset load --name <preset_or_hf_repo> [--split train] [--limit <N>] [--subset <corpus|qa>] [--corpus-only] [--data-root <dir>] [--json]
-```
-### `deepfix index`
-Build dense, sparse, or hybrid LanceDB indexes from a corpus.
-```bash
-deepfix index --dataset <path_to_corpus> --config <config.yaml> --index-dir <dir> [--force] [--if-changed] [--json]
-```
-### `deepfix eval`
-Run DeepEval benchmark evaluation on a QA dataset.
-```bash
-deepfix eval --dataset <path_to_qa> --config <config.yaml> [--index-dir <dir>] [--compare <base.yaml>] [--limit <N>] [--seed <N>] [--no-mlflow] [--json]
-```
-### `deepfix mutate-config`
-Validate and mutate RAG pipeline hyperparameters using dot-notation keys.
-```bash
-deepfix mutate-config --base <base.yaml> --set <key.subkey=value> --output <new_config.yaml> [--json]
-```
-### `deepfix diff-config`
-Structural diff between two RAG YAML configurations.
-```bash
-deepfix diff-config <config_a.yaml> <config_b.yaml> [--json]
-```
-### `deepfix gate`
-Decide keep or revert from an `eval --compare` JSON file. The threshold is `OPTIMIZATION_MIN_PRIMARY_DELTA` (default 0.025), not a hardcoded constant.
-```bash
-deepfix gate --compare <compare.json> --primary <ndcg|recall|precision> [--json]
-```
-### `deepfix schema`
-Print fields, bounds, enums, and the index-time key list.
-```bash
-deepfix schema --json
-```
-### `deepfix run-diagnostic` `[In Progress]`
-Classify low-scoring queries into specific failure modes. There is no `--type` or `--threshold` flag.
-```bash
-deepfix run-diagnostic --dataset <path> --config <config.yaml> [--server-url <url>] [--limit <N>] [--json]
-```
-### `deepfix export` `[In Progress]`
-Export the best candidate configuration bundle and metadata.
-```bash
-deepfix export --config <best_config.yaml> --output <dist_path> [--include-meta] [--json]
-```
-### `deepfix hpo`
-Execute multi-paradigm hyperparameter optimization study using Optuna.
-```bash
-deepfix hpo --config <hpo_config.yaml> [--n-trials <N>] [--storage-uri <uri>] [--paradigm <dense|hybrid|graph>] [--output <best.yaml>] [--json]
-```
----
-## Configuration Schema
-Configurations are validated against Pydantic models in `src/deepfix_rag/config/schema.py`:
+
+## Configuration
+
+### Pipeline config
+
+`configs/default.yaml` is the baseline the API seeds into a fresh workspace as `champion.yaml`. `src/deepfix_rag/config/schema.py` validates it.
+
 ```yaml
 version: "1.0"
 chunking:
@@ -379,163 +353,333 @@ chunking:
   size: 1024                # 64 to 16000
   overlap: 64               # must be < size for sentence and fixed
 embedding:
-  batch_size: 32            # the model id is EMBEDDING_MODEL in the environment, not a config key
+  batch_size: 32            # the model id is EMBEDDING_MODEL, not a config key
 retrieval:
   backend: hybrid           # hybrid | dense | bm25 | graph | mixed
   top_k: 10                 # 1 to 100
   fusion_mode: reciprocal_rerank  # reciprocal_rerank | relative_score | dist_based_score | simple
-  dense_weight: 0.5         # 0.0 to 1.0
-  bm25_weight: 0.5          # 0.0 to 1.0
+  dense_weight: 0.5         # read only by relative_score and dist_based_score
+  bm25_weight: 0.5          # read only by relative_score and dist_based_score
   language: german          # a PyStemmer algorithm name
-  query_expansion_num: 1    # 0 to 8
+  query_expansion_num: 1    # 0 to 8; above 1 calls an LLM
 rerank:
   enabled: false
-  top_n: 5                  # when enabled, top_n <= retrieval.top_k and eval.cutoff_k <= top_n
+  min_relevance_score: 0.3  # default; passages below the floor are dropped
+  top_n: 5                  # top_n <= retrieval.top_k and eval.cutoff_k <= top_n
 generation:
   temperature: 0.0
   max_tokens: 4096
 eval:
-  cutoff_k: 5               # nDCG@k, R@k, and P@k. Independent of retrieval.top_k
+  cutoff_k: 5               # nDCG@k, R@k, P@k, independent of retrieval.top_k
 ```
 
-`embedding.model`, `rerank.model`, and `generation.model` are not config keys. `deepfix mutate-config` rejects them. The embedding model, reranker, and generation model come from `EMBEDDING_MODEL`, `COHERE_MODEL`, and `LLM_MODEL`. Run `deepfix schema --json` for the live field list and `index_time_keys`.
+Index-time keys force a rebuild when they change: `chunking.*`, `retrieval.backend`, `retrieval.vector_store`, `retrieval.bit_width`, `retrieval.graph_store`, `retrieval.graph_extraction_schema`, `retrieval.graph_max_paths_per_chunk`, `EMBEDDING_MODEL`, and the corpus hash. `deepfix schema --json` prints the live list. `configs/README.md` describes every shipped file.
+
+### Environment variables
+
+Names and purpose only. `example.env` carries the template values and one comment per group; a filled `.env` is never committed.
+
+**Tracking**
+
+| Variable | Purpose |
+| :--- | :--- |
+| `MLFLOW_TRACKING_URI` | Tracking server for every machine caller. Internal Compose name in the deployment. |
+| `MLFLOW_DEV_RAG_EXPERIMENT` | Experiment `deepfix eval` logs to. |
+| `MLFLOW_ENABLE_ASYNC_TRACE_LOGGING` | Enables MLflow's async trace flush. |
+| `MLFLOW_BACKEND_STORE_URI` | SQLite store for the `mlflow` service. |
+| `MLFLOW_PUBLIC_HOST` | Host the `mlflow` service's Traefik routers match. Must also appear in `MLFLOW_SERVER_ALLOWED_HOSTS`. Empty keeps the fail-closed `deepfix-mlflow.invalid` default. |
+| `MLFLOW_BASIC_AUTH_USERS` | htpasswd user list for the `deepfix-mlflow-auth` Traefik middleware in front of the MLflow UI. A secret: generate with `htpasswd -nbB admin 'pass' \| sed -e 's/\$/\$\$/g'` and paste the output as-is. The `$$` doubling is required, because the server's docker-compose v1 re-interpolates `.env`. Empty fails closed. |
+| `MLFLOW_SERVER_ALLOWED_HOSTS`, `MLFLOW_SERVER_CORS_ALLOWED_ORIGINS` | `Host` allow-list and CORS origins for the `mlflow` service. MLflow 3.x matches `Host` exactly, so `host` and `host:port` are separate entries. |
+
+**Models and reranking**
+
+| Variable | Purpose |
+| :--- | :--- |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | Answer generation and query expansion. Inside Hermes these also reach `deepfix`, through the eval-env file and the shim. |
+| `LLM_JUDGE_MODEL` | DeepEval judge. May differ from `LLM_MODEL` on the same endpoint. |
+| `DEEPFIX_LLM_DROP_PARAMS` | Omits sampling parameters a provider rejects (some models allow only `temperature=1`). Applies to generation, the judge, and eval. Default on. |
+| `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL` | Embeddings for indexing and retrieval. |
+| `COHERE_BASE_URL`, `COHERE_MODEL` | Reranker; the client posts to `<COHERE_BASE_URL>/rerank`. |
+| `OPENROUTER_API_KEY` | Bearer for the rerank call and for the sandbox's model calls. Distinct from `LLM_API_KEY`. |
+
+**Storage and datasets**
+
+| Variable | Purpose |
+| :--- | :--- |
+| `S3_ENDPOINT_URL`, `S3_URI`, `S3_REGION` | Object store endpoint, bucket/prefix, and region. |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Root object-store key. Writes the run bundle; never given to Hermes. |
+| `HF_TOKEN` | Hugging Face token for the dataset loaders. |
+
+**Hermes and optimization**
+
+| Variable | Purpose |
+| :--- | :--- |
+| `API_SERVER_KEY` | Bearer the API sends to the Hermes optimization gateway. At least 16 characters; placeholders are rejected. |
+| `HERMES_BASE_URL` | Where the API reaches the optimization gateway. |
+| `HERMES_MODEL`, `HERMES_MODEL_PROVIDER` | Agent model id and provider segment. `HERMES_MODEL` is required; the sandbox refuses to boot without it. |
+| `HERMES_MODEL_BASE_URL` | Optional non-default OpenAI-compatible endpoint for that model. Unset means OpenRouter. |
+| `HERMES_S3_ACCESS_KEY_ID`, `HERMES_S3_SECRET_ACCESS_KEY` | The `hermes-optimizer` key, limited to `optimization/runs/*`. |
+| `OPTIMIZATION_AGENT` | Which agent runs a round. `hermes` is the only accepted value; anything else fails settings validation. |
+| `OPTIMIZATION_MIN_DEV_QUESTIONS`, `OPTIMIZATION_MIN_NEW_DEV_QUESTIONS`, `OPTIMIZATION_MIN_HOLDOUT_QUESTIONS` | Minimum labeled questions before a run starts instead of being skipped. |
+| `OPTIMIZATION_MIN_PRIMARY_DELTA`, `OPTIMIZATION_SECONDARY_TOLERANCE` | How much the primary metric must gain, and how far a secondary metric may fall. |
+| `OPTIMIZATION_RUN_TIMEOUT_HOURS`, `OPTIMIZATION_HEARTBEAT_STALL_MINUTES` | Wall clock before a run is failed, and the silence that fails it as stalled. |
+
+**Admin Hermes chat** (off by default)
+
+| Variable | Purpose |
+| :--- | :--- |
+| `HERMES_CHAT_ENABLED` | Starts the chat profile's standalone gateway. `false` means no chat process and nothing on 8643. |
+| `HERMES_CHAT_API_SERVER_KEY` | Bearer for the chat profile only. Never the optimization key. |
+| `HERMES_CHAT_MODEL`, `HERMES_CHAT_BASE_URL` | Chat model (empty falls back to `HERMES_MODEL`) and where the API reaches the gateway. |
+| `MLFLOW_HERMES_CHAT_EXPERIMENT` | Trace experiment for chat turns, separate from the optimizer's. |
+| `ADMIN_CHAT_MAX_PROMPT_CHARS`, `ADMIN_CHAT_MAX_MESSAGES`, `ADMIN_CHAT_TURN_TIMEOUT_SECONDS`, `ADMIN_CHAT_DIGEST_MAX_CHARS`, `ADMIN_CHAT_MAX_TURNS_PER_WINDOW`, `ADMIN_CHAT_TURN_WINDOW_SECONDS`, `ADMIN_CHAT_MAX_CONCURRENT_TURNS`, `ADMIN_CHAT_ACTION_TTL_SECONDS`, `ADMIN_CHAT_STEP_TAIL`, `ADMIN_CHAT_STEP_READ_BYTES`, `ADMIN_CHAT_AUDIT_RETENTION_DAYS` | Ten request limits plus the audit retention window. Defaults are in `docker-compose.yml` and `src/deepfix_rag/config/settings.py`. |
+
+**Product API and web**
+
+| Variable | Purpose |
+| :--- | :--- |
+| `WEB_ORIGIN` | Origin of the web app. Must equal `BETTER_AUTH_URL`: it is the token issuer and audience. |
+| `AUTH_JWKS_URL` | Where the API fetches the public keys that sign identity tokens. Defaults to `<WEB_ORIGIN>/api/auth/jwks`. |
+| `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL` | Better Auth signing secret and the web app's own public origin. |
+| `API_INTERNAL_URL` | FastAPI as seen from the web container. |
+| `ALLOWED_EMAIL_DOMAINS` | Comma-separated domains allowed to register. Empty allows anyone. |
+| `PRODUCT_DATA_DIR`, `WORKSPACE_DIR` | SQLite database directory and the shared corpus/index/config workspace. |
+| `DEEPFIX_LOG_LEVEL` | Console level for the `deepfix_rag` and `apscheduler` loggers. One of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`; an unknown value warns and falls back to `INFO`. |
+| `RUSTFS_CONSOLE_ENABLE` | The RustFS console. Off by default and unreachable from the host. |
+| `DEEPFIX_WEB_HOST`, `DEEPFIX_API_HOST` | Public hostnames the `web` and `backend-api` Traefik routers match. Routing lives in `docker-compose.yml`, so these replace the Dokploy Domain entries. Empty keeps the fail-closed `*.invalid` default. |
+
+**Diagnostic server and graph stores** (both optional)
+
+| Variable | Purpose |
+| :--- | :--- |
+| `DEEPFIX_SERVER_URL`, `DEEPFIX_API_KEY` | Analysis server address and the key `deepfix-sdk` sends. |
+| `DEEPFIX_LLM_API_KEY`, `DEEPFIX_LLM_BASE_URL`, `DEEPFIX_LLM_MODEL_NAME`, `DEEPFIX_LLM_TEMPERATURE`, `DEEPFIX_LLM_MAX_TOKENS`, `DEEPFIX_LLM_CACHE`, `DEEPFIX_LLM_TRACK_USAGE`, `LITELLM_DROP_PARAMS`, `DEEPFIX_SEARCH_PROVIDER`, `NUM_REASONING_CHAINS`, `DEEPFIX_SERVER_DATABASE_URL`, `MLFLOW_EXP_NAME` | The analysis server's own model, search, and storage settings. It does not import this package, so these do not configure the API or the optimizer. |
+| `MEMGRAPH_URL`, `MEMGRAPH_USERNAME`, `MEMGRAPH_PASSWORD` | Memgraph connection for `retrieval.backend=graph`. |
+| `FALKORDB_HOST`, `FALKORDB_PORT`, `FALKORDB_USERNAME`, `FALKORDB_PASSWORD`, `FALKORDB_DATABASE` | FalkorDB connection for the same backend. |
+
+`web/.env.example` covers local development of the web app alone: `VITE_API_BASE_URL`, `API_INTERNAL_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `AUTH_DATABASE_PATH`, `ALLOWED_EMAIL_DOMAINS`.
+
+**Advanced, unset by default**: `AUTH_ISSUER`, `AUTH_AUDIENCE`, `MAX_DISPLAYED_HITS`, `LLM_CONTEXT_WINDOW`, `DEEPFIX_INDEX_TIMEOUT_SECONDS` (`0` disables the index workflow timeout), `DATA_ROOT`, `DATA_PROCESSES_DIR`, `DEEPFIX_HOME`.
+
 ---
-## Autonomous Optimization Workflow (Hermes Agent)
-In autonomous mode, an LLM agent executes multi-cycle optimization loops guided by the DeepFix skill plugin:
-1. **Observe**: Agent runs `deepfix run-diagnostic` and `deepfix eval` on the `dev` split.
-2. **Match Skill**: Agent matches identified failures to modular skill instructions under `.agents/skills/`:
-   - `.agents/skills/chunking-tuning/SKILL.md` (addressing context fragmentation)
-   - `.agents/skills/rerank-calibration/SKILL.md` (raising `retrieval.top_k` and turning rerank on)
-   - `.agents/skills/hybrid-fusion-tuning/SKILL.md` (fusion mode and weights; alias `query-rewriting`)
-   - `.agents/skills/deflection-and-refusal/SKILL.md` (manual only; not used by the optimization loop)
-   - `.agents/skills/retrieval-backend-selection/SKILL.md` (dense vs. bm25 vs. hybrid; alias `embedding-selection`)
-3. **Act**: Agent mutates configuration (`deepfix mutate-config`), rebuilds index (`deepfix index` if needed), and re-evaluates (`deepfix eval --compare`).
-4. **Decide**: If metrics improve, the mutation is adopted as the new baseline; otherwise, it is reverted.
-5. **Log**: All runs, parameters, and evaluation deltas are logged to MLflow.
+
+## How the optimizer decides
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant API as backend-api
+    participant S3 as rustfs
+    participant H as hermes
+    participant ML as mlflow
+
+    Admin->>API: POST /admin/optimization/run
+    API->>API: export feedback, split dev and holdout
+    API->>API: skip when too few labeled questions
+    API->>S3: stage input/ bundle (champion, dev, corpus, index, HPO space)
+    API->>H: POST /v1/runs (Idempotency-Key = run_id)
+    loop until terminal
+        H-->>API: GET /v1/runs/{id}/events
+        API->>API: step lines, heartbeat line, stall check
+    end
+    H->>S3: upload output/result.json + candidate.yaml
+    API->>S3: read result.json as root key
+    API->>API: re-score candidate on dev and holdout
+    API->>API: apply_candidate decides promoted or rejected
+    API->>ML: eval runs, promotion numbers
+```
+
+**One entry point.** `POST /admin/optimization/run`, the *Run now* button, the nightly schedule, and a confirmed chat action all call the same `start_optimization_run`, so the four cannot drift. Only one run may exist at a time; a second start is refused with `RunInProgress`.
+
+**The backend owns the numbers.** The dev/holdout split comes from labeled feedback: roughly 20% of questions are holdout, chosen by a stable hash of the normalized query text, and holdout question text never enters the run bundle (`reject_holdout_leaks` refuses a bundle that contains one). Holdout scoring, the gate, and promotion stay in this process. Hermes reads dev data only, writes a recommendation, and never promotes.
+
+**`apply_candidate` is the only writer of `configs/champion.yaml`** after the workspace is seeded. It validates the candidate, rebuilds the index beside the serving one when an index-time key changed, scores candidate and champion on dev and holdout, archives the previous champion under `configs/history/`, and replaces the file only on a promotion. Everything else treats the champion as read-only.
+
+**The gate.** Promotion needs the primary metric to gain at least `OPTIMIZATION_MIN_PRIMARY_DELTA` (default `0.025`) on dev, no higher-is-better metric to fall past `OPTIMIZATION_SECONDARY_TOLERANCE` (default `-0.01`), a non-negative holdout primary delta, and more holdout questions won than lost. A rejection, a failed score, and a promotion are all stored on the run row with their deltas, which is what the Recent runs table shows.
+
+**Stalls.** The `deepfix` shim rewrites `output/heartbeat.json` every 30 seconds while a command runs. With no non-keepalive event and no fresh heartbeat for `OPTIMIZATION_HEARTBEAT_STALL_MINUTES` (default 5), the run fails as `Stalled: no heartbeat for N minutes.` instead of waiting out the run timeout. `: keepalive` comments on the stream do not count as progress.
+
+**The nightly schedule.** `OptimizationScheduler` runs inside the API process on APScheduler 3.x. The SQLite row is the source of truth and the live job is rebuilt from it at every start, so a restart and the `next_run_at` the admin screen shows cannot disagree. The default is `0 2 * * *` in `Europe/Berlin`; missed fire times coalesce, `max_instances=1`, a fire time is honoured up to five minutes late, and a fire time missed while the process was down is not caught up. `PATCH /admin/optimization` persists a new cron and reschedules at once; an invalid expression leaves both unchanged.
+
+**The sandbox.** `docker/hermes/Dockerfile` pins `nousresearch/hermes-agent` by digest, adds a Python 3.12 venv for `deepfix`, the twelve skills read-only, and two plugins: `hermes-otel` for traces and `deepfix-run-tag` for the `deepfix.run_id` attribute. The optimization profile's toolsets are `terminal`, `file`, and `skills`; `agent.max_turns` is 40.
+
+**The secret scrub.** `optimization._secrets` / `_redact` removes every configured secret from step lines, heartbeats, terminal output, and stored reasons, and the same key list — extended with the chat key — is used by the run-tag plugin and the CLI shim. It is the only thing between a leaked value and the step log; never remove a name from it.
+
 ---
-## Project Organization
-```
-deepfix-rag/
-├── configs/                       <- RAG configuration YAML templates
-│   ├── default.yaml               <- Default hybrid baseline
-│   ├── octen.yaml                 <- Octen-8B embedding configuration
-│   └── rerank.yaml                <- Re-ranking configuration
-├── data/                          <- Benchmark data and local indexes (ignored by git)
-│   ├── datasets/                  <- Ingested benchmark splits (corpus.jsonl, qa.jsonl)
-│   └── indexes/                   <- LanceDB table indexes
-├── docs/                          <- PRD, architecture notes, and UX flows
-│   ├── prd-deepfix-cli.md         <- Comprehensive Product Requirements Document
-│   └── plan-deepfix-ux-flow.md    <- UX flow plan and architectural boundary specs
-├── models/                        <- Local serialized models / cache
-├── notebooks/                     <- Exploratory Jupyter notebooks
-├── src/deepfix_rag/               <- Main Python package source code
-│   ├── cli/                       <- CLI subcommands (Typer)
-│   │   ├── config.py              <- mutate-config and diff-config
-│   │   ├── dataset.py             <- dataset load, list, and unanswerable generation
-│   │   ├── diagnostic.py          <- run-diagnostic (failure analysis)
-│   │   ├── eval.py                <- eval with DeepEval and delta comparisons
-│   │   ├── export.py              <- export configuration bundles
-│   │   ├── hpo.py                 <- multi-paradigm Optuna HPO study CLI
-│   │   ├── index.py               <- index building with LanceDB
-│   │   └── ui.py                  <- Rich console formatting and JSON output
-│   ├── config/                    <- Configuration schema and mutator logic
-│   │   ├── hpo.py                 <- Optuna HPO search space and study config
-│   │   ├── mutator.py             <- Parameter override and diff engine
-│   │   ├── schema.py              <- Pydantic RAGConfig and DataLoaderConfig schemas
-│   │   └── settings.py            <- Environment settings and logger setup
-│   ├── data.py                    <- Benchmark loader strategies and DataLoader facade
-│   ├── diagnostics/               <- Failure mode classification engine
-│   ├── evaluation/                <- Evaluation runner and MLflow integrations
-│   │   └── runner.py              <- DeepEval pipeline execution runner
-│   ├── hpo.py                     <- HyperparameterOpt execution engine
-│   ├── pipeline.py                <- LlamaIndex Workflow RAG pipeline (hybrid/dense/BM25)
-│   └── main.py                    <- Entrypoint CLI application (`deepfix`)
-├── tests/                         <- Test suite (pytest + conftest.py)
-│   ├── conftest.py                <- Shared fixtures (cli_runner, configs, benchmark paths)
-│   ├── data/                      <- Test benchmark datasets
-│   │   ├── sample_corpus.jsonl    <- Sample German legal corpus for tests
-│   │   └── sample_qa.jsonl        <- Sample German legal QA pairs
-│   ├── test_cli.py                <- CLI subcommands, JSON schema & exit codes
-│   ├── test_config_mutator.py     <- Config schema, parameter mutations & diffs
-│   ├── test_dataset_cli.py        <- Dataset CLI commands and split isolation
-│   ├── test_dataset_loaders.py    <- Hugging Face / local dataset loader routing
-│   ├── test_end_to_end.py         <- Full ingestion, LanceDB indexing & hybrid retrieval
-│   └── test_index_creation.py     <- LanceDB index building & overwrite safety
-├── candidate_manifest.json        <- Example MLflow candidate artifact
-├── Makefile                       <- Development and environment convenience tasks
-├── pyproject.toml                 <- Package dependencies, Ruff & pytest configuration
-├── scripts/register_prompt.py     <- Script to register RAG prompts with MLflow
-└── README.md                      <- Project documentation (this file)
-```
+
+## Ask chat
+
+The Ask page asks questions over the shared corpus. On `feat/hermes-optimizer` today it answers one question at a time and returns the whole reply when it is ready.
+
+**[PR #23 (`feat/ask-chat-streaming`)](https://github.com/Mittelstand-Zukunftslab/deepfix-rag/pull/23) lands the streaming, multi-turn version** that the recording above shows:
+
+- **Streaming** through the Vercel AI SDK `useChat` runtime and Assistant UI, over an AI SDK UI message stream from `POST /ask/chat/completions`.
+- **Multi-turn threads** stored server-side, with a conversation sidebar; a reload rejoins a running turn instead of duplicating it.
+- **Retrieval as a tool.** `search_documents` is the only tool, chosen at most `ASK_CHAT_MAX_TOOL_CALLS` (3) times per turn, with the last step forced to prose. Passages below `rerank.min_relevance_score` never reach the tool, and retrieved text is treated as untrusted data inside delimiters.
+- **Stop** as an explicit `POST /ask/chat/turns/{turn_id}/cancel` rather than a dropped socket, keeping the partial text and the evidence it used.
+- **Grounding badges** — Grounded, Partly grounded, Reused earlier evidence, Not searched, Not found in the documents, Stopped, partial answer — plus numbered citations and a sources panel where every passage stays votable.
+- **Limits as `ASK_CHAT_*` variables**: turns per window, concurrent turns, message and passage size, turn timeout, reasoning effort, output tokens.
+
+The Ask chat deliberately calls `LLM_MODEL`, so a deployment does not gain a second generation model. `docs/ask-chat-verification.md` on that branch is the operator runbook for the deployed stack; it is prepared, not yet run.
+
+## Admin Hermes chat
+
+An admin-only assistant that answers questions about this server's schedule, champion, and recent runs, and can hand the admin a typed action card.
+
+- **Off by default.** `HERMES_CHAT_ENABLED=false` means no chat gateway process and nothing on 8643. Every Hermes-facing chat route answers 503 with `code: "chat_disabled"`; `GET /admin/chat/audit` and `DELETE /admin/chat/threads/{thread_id}` stay reachable, because turning chat off must not hide what chat already did.
+- **A separate gateway.** The chat profile is its own Hermes gateway on 8643 with no terminal, file, or code-execution toolset, so it cannot run `deepfix`. `HERMES_CHAT_API_SERVER_KEY` is its bearer; `API_SERVER_KEY` is never used for it.
+- **One runtime per thread.** Each thread gets its own AI SDK `Chat`, keyed and seeded from the server's stored history, so switching threads mid-stream cannot move a reply between conversations and a reload cannot duplicate a message. The backend translates Hermes's OpenAI chunk frames into the AI SDK UI message stream and strips the upstream model id.
+- **Action cards.** A reply may carry `deepfix-action` blocks naming `start_optimization_run` or `cancel_optimization_run` (at most two per reply; an unknown kind or a cancel for a run this server does not have is dropped). Nothing runs until the admin presses **Confirm** on the card, and the action goes through the same domain function the Optimization screen uses. Promotion is unreachable from chat: `apply_candidate` and the holdout data are not exposed. Cards expire after `ADMIN_CHAT_ACTION_TTL_SECONDS`.
+- **Threads, audit, retention.** A thread delete is a hard delete, children before parent, in one transaction; audit rows survive it with `thread_deleted: true` and no message text. Audit rows are bounded by age only — `ADMIN_CHAT_AUDIT_RETENTION_DAYS` (default 14; `0` keeps them forever) — pruned hourly, whether chat is on or off.
+- **Tracing.** A chat turn is traced in `MLFLOW_HERMES_CHAT_EXPERIMENT`, separate from the optimizer's `deepfix_hermes`, with `deepfix.chat_thread_id` and `deepfix.chat_turn_id` on the spans and `content_capture` off.
+
+The operator runbook is [`docs/admin-hermes-chat-verification.md`](docs/admin-hermes-chat-verification.md); the interface review is [`docs/admin-chat-interface-review.md`](docs/admin-chat-interface-review.md); the user guide with stills is [`docs/admin-mode.md`](docs/admin-mode.md).
+
 ---
-## Development & Testing
 
-DeepFix uses [pytest](https://docs.pytest.org/) for automated testing and [Ruff](https://docs.astral.sh/ruff/) for code formatting and linting.
+## Published ports
 
-### Running Tests
+`docker-compose.yml` publishes **no** host port for `web`, `backend-api`, `mlflow`, or `rustfs`. Every one of them is reachable only through the Traefik instance Dokploy runs, which attaches to the Compose network and proxies to the container port:
 
-Run the full test suite with `uv`:
+| Service | Container port | Published | How traffic arrives |
+| :--- | :--- | :--- | :--- |
+| `web` | `8080` | none | Routers declared in `docker-compose.yml`, host from `DEEPFIX_WEB_HOST` |
+| `backend-api` | `8000` | none | Routers declared in `docker-compose.yml`, host from `DEEPFIX_API_HOST` |
+| `mlflow` | `5000` | none | Routers declared in `docker-compose.yml`, host from `MLFLOW_PUBLIC_HOST`, behind basic auth |
+| `rustfs` | `9000`, `9001` | none | Compose network only; the console stays off |
+
+Routing for all three is defined in `docker-compose.yml`, not in Dokploy. Each service joins `dokploy-network`, sets `traefik.docker.network`, and declares an http router (`web`, with `redirect-to-https@file`) and an https router (`websecure`, `tls.certresolver=letsencrypt`), plus `traefik.http.services.<name>.loadbalancer.server.port`. `mlflow`'s https router also carries `deepfix-mlflow-auth`. The Dokploy Domain entries for these services must be **removed**, or a second router claims the same host.
+
+The repo is therefore the single source of routing: a single-service `docker compose up --no-deps` from the plain compose file keeps the sites up. `mlflow`'s basic-auth user list is `MLFLOW_BASIC_AUTH_USERS`, a deployment secret; every `$` in the bcrypt hash must be doubled (`$$`), because the server's docker-compose v1 re-interpolates `.env`. Empty fails closed, so a missing secret leaves the UI shut rather than open.
+
+Nothing here binds a host port for these four services. If a deployment genuinely needs host access for a probe, bind it to loopback (`127.0.0.1:8000:8000`) so it is not reachable from outside the machine.
+
+`docker-compose.yml` declares `dokploy-network` as external. A laptop that runs the Compose stack instead of the dev servers needs that network to exist first:
+
 ```bash
-uv run --env-file .env pytest -v
-```
-Alternatively, with an active virtual environment:
-```bash
-pytest
-# or via Makefile
-make test
-```
-
-### Pytest Markers & Selective Execution
-
-Tests are categorized using markers registered in `pyproject.toml` to allow targeted execution:
-
-| Marker | Description | Example Target |
-| :--- | :--- | :--- |
-| `unit` | Fast unit tests with no network or external dependencies | Schema validation, mutators, loaders |
-| `cli` | Typer CLI commands, JSON contract & exit code validation | `test_cli.py`, `test_dataset_cli.py` |
-| `integration` | Tests requiring local filesystem, LanceDB tables, or loaders | `test_index_creation.py`, local loader tests |
-| `e2e` | Full end-to-end pipeline ingestion, embedding & retrieval | `test_end_to_end.py` |
-| `network` | Tests interacting with live Hugging Face Hub APIs | Live dataset download tests |
-
-#### Run Fast Unit Tests Only
-```bash
-uv run --env-file .env pytest -v -m "unit"
+docker network create dokploy-network   # once, on a host that is not Dokploy
 ```
 
-#### Run CLI Tests Only
-```bash
-uv run --env-file .env pytest -v -m "cli"
-```
+`diagnostic-agent` (`8844`) and the optional `memgraph` / `falkordb` (`7687`, `6379`) still publish. They are optional, off the public path, and out of scope for this lockdown.
 
-#### Run Fast Tests (Skip Network & E2E)
-```bash
-uv run --env-file .env pytest -v -m "not network and not e2e"
-```
-
-#### Run End-to-End Pipeline Tests
-```bash
-uv run --env-file .env pytest -v -m "e2e"
-```
-
-### Shared Fixtures (`tests/conftest.py`)
-
-Common fixtures are defined in [`tests/conftest.py`](tests/conftest.py) for reuse across test modules:
-- **`cli_runner`**: Provides an isolated `typer.testing.CliRunner` instance.
-- **`default_config_path`**: Path to root [`configs/default.yaml`](configs/default.yaml).
-- **`sample_corpus_path`**: Path to [`tests/data/sample_corpus.jsonl`](tests/data/sample_corpus.jsonl).
-- **`sample_qa_path`**: Path to [`tests/data/sample_qa.jsonl`](tests/data/sample_qa.jsonl).
-- **`default_rag_config`**: Fresh default `RAGConfig` instance.
-- **`sample_rag_config`**: Pre-configured `RAGConfig` referencing sample benchmark fixtures.
-
-### Code Quality & Linting
-```bash
-# Check code style and imports with ruff
-uv run ruff check
-
-# Automatically format and fix issues
-uv run ruff check --fix
-uv run ruff format
-```
 ---
+
+## MLflow and RustFS lockdown
+
+MLflow has no authentication of its own and the RustFS console has no IAM policy in front of it, so neither is published. `docker-compose.yml` declares no `ports:` entry for `mlflow` or `rustfs`, and `RUSTFS_CONSOLE_ENABLE` defaults to `false`.
+
+| Service | Host port | Reached as | Who needs it |
+| :--- | :--- | :--- | :--- |
+| MLflow | none | `MLFLOW_TRACKING_URI` on the Compose network | `backend-api`, `hermes`, `diagnostic-agent` |
+| RustFS S3 API | none | `S3_ENDPOINT_URL` on the Compose network | `backend-api`, `hermes`, LanceDB in both |
+| RustFS console | none | not started | nothing in this repository |
+
+Machine-to-machine traffic never leaves the host. A human reads the MLflow UI through the `mlflow` service's own Traefik routers: the `web` entrypoint redirects to HTTPS, and `websecure` terminates TLS and requires the `deepfix-mlflow-auth` basic-auth middleware. Both are labels in `docker-compose.yml`. Keep that domain's `Host` in `MLFLOW_SERVER_ALLOWED_HOSTS` and its origin in `MLFLOW_SERVER_CORS_ALLOWED_ORIGINS`, or MLflow rejects the request before the UI loads.
+
+The middleware's user list is `MLFLOW_BASIC_AUTH_USERS`, a deployment secret. Generate it with `htpasswd -nbB admin 'pass' | sed -e 's/\$/\$\$/g'` and paste the output: every `$` in the bcrypt hash must be doubled, because the server's docker-compose v1 re-interpolates `.env` and a single-`$` hash is corrupted, failing every login. Doubling is also required in Dokploy's Environment tab, which writes that value into the same `.env`. Empty fails closed: a user list with no entries authenticates nobody, so the UI refuses to open rather than opening unprotected.
+
+The routers are declared here, not in Dokploy, so a redeploy cannot drop the middleware. `mlflow` therefore has **no Dokploy Domain entry**: remove one if it exists, or two routers claim the same `Host` and which one answers is undefined.
+
+`mlflow_run_url()` builds the admin *open run* link from `MLFLOW_TRACKING_URI`. With an internal host it returns nothing and the admin table shows a dash instead of an unopenable link.
+
+Rollback is local and leaves data alone: add a loopback-only `ports:` entry for a session, set `RUSTFS_CONSOLE_ENABLE=true`, or move the router's host. Nothing here deletes the `mlflow_artifacts` or `rustfs_data` volume, changes a bucket policy, or rotates a key.
+
+`memgraph` and `falkordb` are outside this lockdown: `compose.graphdb.yml` publishes `7687` and `6379`, they are optional, and the promotion gate rejects the `graph` and `mixed` backends a round would need them for.
+
+---
+
+## Deployment
+
+The target is Dokploy with one Compose stack on a **7.6 GB** host. Full notes: [`docs/deployment.md`](docs/deployment.md).
+
+- **Rebuild only the service you changed.** `docker compose up -d --no-deps --build <service>` leaves the rest of the stack running. `backend-api` for `src/deepfix_rag/**`, `configs/**`, the `Dockerfile`, or `uv.lock`; `hermes` for `docker/hermes/**`, `.agents/skills/**`, or `compose.hermes.yml`; `web` for `web/**`.
+- **Leave auto-deploy off on purpose.** A full-stack rebuild restarts every container at once, and the pull, build, and start burst is what exhausts the host. Deploy by hand, one service at a time.
+- **Memory caps are ceilings, not reservations.** `hermes` 4 GB plus `cpus: "2"`, `mlflow` 2 GB, `rustfs` and `diagnostic-agent` 1 GB each, graph stores 1 GB each, `backend-api` and `web` uncapped. If memory is tight, lower the chat's appetite first (`ADMIN_CHAT_MAX_CONCURRENT_TURNS`, then the chat timeouts and prompt cap) rather than raising `hermes`.
+- **One API worker.** SQLite, the index writer, and the scheduler all assume it.
+- **Secrets live in the deployment environment.** Set the variables above as Dokploy environment variables; never commit a filled `.env`.
+- **Domains.** Nothing publishes a host port; each public route is a Traefik router declared in `docker-compose.yml`. `web`, `backend-api`, and `mlflow` each declare an http and an https router, with the host from `DEEPFIX_WEB_HOST`, `DEEPFIX_API_HOST`, and `MLFLOW_PUBLIC_HOST`; the Dokploy Domain entries for them must be removed, or a second router claims the same host. RustFS has none, and its console stays off. See [Published ports](#published-ports).
+
+---
+
+## Testing
+
+```bash
+uv run --env-file .env pytest -v -m "not network and not e2e"   # the fast suite
+uv run pytest -m unit          # unit
+uv run pytest -m cli           # CLI and JSON contract
+uv run pytest -m api           # FastAPI routes and the OpenAPI contract
+```
+
+`make test` runs the fast selection without the env file; `make lint` runs `ruff format --check` and `ruff check`; `make format` fixes both.
+
+| Marker | What it covers |
+| :--- | :--- |
+| `unit` | No network, no heavy I/O. Schema, mutators, helpers, the skills contract. |
+| `cli` | Typer commands, the JSON contract, exit codes. |
+| `integration` | Local filesystem, LanceDB, loaders, the API app. |
+| `e2e` | Full ingestion, embedding, and retrieval. |
+| `network` | Live Hugging Face or OpenRouter endpoints. |
+| `api` | FastAPI routes, schemas, and the OpenAPI contract. |
+
+`tests/conftest.py` deselects every `network` case unless the run names `network` or `e2e` in `-m`, or points at a test file by path — a command-line `-m` replaces `addopts` instead of intersecting with it. Tests run against real code and local fixtures; domain logic is not mocked. Shared fixtures are `cli_runner`, `default_config_path`, `sample_corpus_path`, `sample_qa_path`, `default_rag_config`, `sample_rag_config`, `populated_sample_index_dir`, and `identity`.
+
+The web app has its own checks, run from `web/`:
+
+```bash
+bun run typecheck && bun run lint && bun run test
+```
+
+`web/openapi.json` and `web/src/client/` are generated from the API schema. Never edit them; run `bun run generate:api` after changing a route or a Pydantic model, because CI regenerates both and fails if they differ.
+
+CI (`.github/workflows/ci.yml`) runs three jobs: `api` (Ruff on the API package plus the `api` marker), `cli` (Ruff everywhere, `unit` and `cli`, and the `uv tool install` adopter check), and `web` (schema regeneration, typecheck, lint, test). A fourth workflow, `.github/workflows/quickstart.yml`, runs this page's own Quick start commands against a clean runner whenever the README, the Compose files, the Dockerfiles, `example.env`, the web app, or the API changes, so the block above cannot rot unnoticed.
+
+---
+
+## Benchmarks
+
+| Benchmark | Preset / alias | Domain | Upstream split | Source |
+| :--- | :--- | :--- | :--- | :--- |
+| Bundestag QA | `bundestag-qa` | German parliamentary debates and legislative inquiry QA (DIP) | `train` | `wirthual/dip-bundestag-qa`, corpus `wirthual/dip-bundestag` |
+| Bundestag corpus | `bundestag-corpus` | Corpus only | `train` | `wirthual/dip-bundestag` |
+| Legal RAG Bench | `legal-rag-bench` | Statutory analysis and legal QA (US statutes, regulatory code, footnotes) | `test`, subsets `corpus` and `qa` | `isaacus/legal-rag-bench` |
+| Custom | any path, directory, or `HF:<repo>` | Anything | your files | local JSON/JSONL or Hugging Face |
+
+The loaders are strategies behind `DataLoader` (`src/deepfix_rag/data.py`): `BundestagLoader`, `LegalRagBenchLoader`, `HuggingFaceLoader`, and `LocalFileLoader`.
+
+---
+
+## API and web app
+
+`src/deepfix_rag/api/` is a FastAPI service around the same domain layer the CLI uses; `web/` is the TanStack Start app. Every `/api/*` call except `/api/auth/*` goes through the web server's same-origin proxy.
+
+| Area | Routes |
+| :--- | :--- |
+| Health | `GET /health` |
+| Documents | `POST /documents`, `GET /documents`, `DELETE /documents/{doc_id}` |
+| Index | `GET /index`, `POST /admin/index/rebuild` |
+| Retrieval | `POST /retrieval`, `POST /ask`, `GET /interactions/{interaction_id}` |
+| Feedback | `POST /feedback`, `POST /feedback/comments`, `GET /admin/feedback/summary` |
+| History | `GET /admin/interactions`, `GET /admin/interactions/{interaction_id}` |
+| Optimization | `GET /admin/optimization`, `PATCH /admin/optimization`, `POST /admin/optimization/run`, `POST /admin/optimization/runs/{run_id}/cancel` |
+| Admin chat | `POST /admin/chat/completions`, `GET/POST /admin/chat/threads`, `GET/DELETE /admin/chat/threads/{thread_id}`, `GET /admin/chat/turns/{turn_id}/stream`, `GET /admin/chat/audit`, `POST /admin/chat/actions/{action_id}/confirm`, `POST /admin/chat/actions/{action_id}/reject`, `GET/POST /admin/chat/threads/{thread_id}/runs` |
+
+Everything under `/admin/*` requires the `admin` role, checked in the API with `require_admin` (403 `FORBIDDEN`, "Only admins can do this.") and again in the web app's middleware. `GET /docs` on a running API serves the live OpenAPI schema.
+
+Votes on passages and answers become the dev and holdout evaluation questions, which is how the corpus a team actually uses turns into the benchmark the optimizer is scored on.
+
+---
+
+## Documentation
+
+- [`AGENTS.md`](AGENTS.md) — how work is planned, committed, and tested.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — branching, commits, pull requests, and what a test has to cover.
+- [`SECURITY.md`](SECURITY.md) — how to report a vulnerability privately.
+- [`docs/admin-mode.md`](docs/admin-mode.md) — the admin user guide, with stills from the tour.
+- [`docs/deployment.md`](docs/deployment.md) — Dokploy, memory caps, rebuild order, secrets.
+- [`docs/README.md`](docs/README.md) — the docs index.
+- [`configs/README.md`](configs/README.md) — every shipped configuration and when to use it.
+- [`tasks/`](./tasks/) — the directory of PRDs, stories, plans, and implementation notes, starting with [`tasks/prd-hermes-optimizer.md`](./tasks/prd-hermes-optimizer.md).
+
 ## License
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
+
+MIT — see [LICENSE](LICENSE).

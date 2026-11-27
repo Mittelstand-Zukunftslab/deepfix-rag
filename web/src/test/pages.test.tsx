@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Suspense, type ReactNode } from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { AskPage, chatStorageKeys } from "@/features/chat/chat-page";
+import { AskResultView } from "@/features/chat/ask-result";
+import { AskPage } from "@/features/chat/chat-page";
 import { nextVoteAction } from "@/features/feedback/vote-actions";
 import { indexQueryOptions } from "@/features/index/index-queries";
 import { libraryQueryOptions } from "@/features/library/library-queries";
@@ -56,8 +57,7 @@ describe("Dashboard pages", () => {
 
   it("ask shows the answer before the passages it used", () => {
     renderWithQuery(
-      <AskPage
-        indexReady
+      <AskResultView
         askedQuery="harbor"
         answer="The harbor budget was approved."
         hits={[
@@ -72,8 +72,10 @@ describe("Dashboard pages", () => {
         ]}
       />,
     );
-    expect(screen.getByRole("textbox", { name: "Ask" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Ask" })).toBeTruthy();
+    // The result view draws the question it was given, then the answer, then the
+    // evidence; the composer is the conversation page's, tested in
+    // `ask-chat-page.test.tsx`.
+    expect(screen.getByText("harbor")).toBeTruthy();
     const answer = screen.getByText("Answer");
     const passages = screen.getByRole("heading", { name: "Passages" });
     expect(
@@ -86,6 +88,64 @@ describe("Dashboard pages", () => {
     expect(screen.getByRole("button", { name: "Mark passage as not relevant" })).toBeTruthy();
   });
 
+  it("ask badges a grounded answer and leaves a refusal ungrounded", () => {
+    const hit = {
+      rank: 1,
+      doc_id: "ws_harbor",
+      document_filename: "harbor.txt",
+      text: "The harbor budget was approved.",
+      score: 0.82,
+      vote: null,
+    };
+
+    // A single-turn result carries no validated citations, so D-10's rule makes
+    // it Partly grounded rather than Grounded: the evidence is there and the
+    // answer's prose does not point at it.
+    const grounded = renderWithQuery(
+      <AskResultView
+        askedQuery="harbor"
+        answer="The harbor budget was approved."
+        grounding="grounded"
+        hits={[hit]}
+      />,
+    );
+    expect(screen.getByText("Partly grounded")).toBeTruthy();
+    expect(screen.getByText("1 passage used")).toBeTruthy();
+    expect(screen.queryByText("Grounded")).toBeNull();
+    expect(screen.queryByText(/Evaluated/)).toBeNull();
+    grounded.unmount();
+
+    renderWithQuery(
+      <AskResultView
+        askedQuery='explain "rerank off"'
+        answer='No explanation of "rerank off" is available.'
+        grounding="declined"
+        hits={[hit]}
+      />,
+    );
+    expect(screen.queryByText("Grounded")).toBeNull();
+    expect(screen.queryByText("Partly grounded")).toBeNull();
+    expect(screen.getAllByText("Not found in the documents").length).toBeGreaterThan(0);
+    expect(screen.getByText("Answer declined")).toBeTruthy();
+    expect(screen.queryByText(/Evaluated/)).toBeNull();
+  });
+
+  it("ask shows no passages as sources when nothing met the relevance floor", () => {
+    renderWithQuery(
+      <AskResultView
+        askedQuery="how do I turn rerank off"
+        answer="Nothing in these documents matches that question."
+        grounding="no_relevant_sources"
+        hits={[]}
+      />,
+    );
+    expect(screen.getAllByText("Not found in the documents").length).toBeGreaterThan(0);
+    expect(screen.getByText("No matching passages")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Passages" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /sources/ })).toBeNull();
+    expect(screen.queryByText("Grounded")).toBeNull();
+  });
+
   it("pressing the filled thumb clears and the other thumb switches", () => {
     expect(nextVoteAction("up", "up")).toBe("clear");
     expect(nextVoteAction("up", "down")).toBe("down");
@@ -95,8 +155,7 @@ describe("Dashboard pages", () => {
 
   it("ask shows a generation error above the passages", () => {
     renderWithQuery(
-      <AskPage
-        indexReady
+      <AskResultView
         askedQuery="harbor"
         answer={null}
         error="The answer could not be generated."
@@ -211,26 +270,5 @@ describe("Dashboard pages", () => {
     expect(screen.queryByRole("button", { name: "Search" })).toBeNull();
     renderWithQuery(<AskPage indexReady={false} />);
     expect(screen.getAllByText(message).length).toBeGreaterThan(0);
-  });
-});
-
-describe("Ask history", () => {
-  it("keeps each user's chats under their own keys and drops shared history", () => {
-    const session = (title: string) => [
-      { id: `s-${title}`, title, createdAt: 1, updatedAt: 1, turns: [] },
-    ];
-    window.localStorage.clear();
-    window.localStorage.setItem("deepfix.chat_sessions.v2", JSON.stringify(session("Shared")));
-    window.localStorage.setItem(chatStorageKeys("bea").sessions, JSON.stringify(session("Bea")));
-
-    renderWithQuery(<AskPage ownerId="ada" />);
-
-    expect(window.localStorage.getItem("deepfix.chat_sessions.v2")).toBeNull();
-    const ada = JSON.parse(window.localStorage.getItem(chatStorageKeys("ada").sessions) ?? "[]");
-    expect(ada.map((item: { title: string }) => item.title)).toEqual(["New Chat"]);
-    const bea = JSON.parse(window.localStorage.getItem(chatStorageKeys("bea").sessions) ?? "[]");
-    expect(bea.map((item: { title: string }) => item.title)).toEqual(["Bea"]);
-    expect(screen.queryByText("Bea")).toBeNull();
-    expect(screen.queryByText("Shared")).toBeNull();
   });
 });

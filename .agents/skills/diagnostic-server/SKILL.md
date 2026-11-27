@@ -31,7 +31,7 @@ Per-case labels `retrieval_miss`, `retrieval_induced_error`, `llm_reasoning_fail
 
 Skip the server when `eval --json` already points to a pathology skill and you only need `delta` from `eval --compare`. Do not install the server into the project virtualenv with `uv sync`; that mixes it with the RAG package.
 
-If `.env` already sets `DEEPFIX_SERVER_URL` to a reachable host (the template uses `https://deepfix-server.mittelstand-zukunftslab.de`), call `run-diagnostic` against that URL and do not launch a local server.
+If `.env` already sets `DEEPFIX_SERVER_URL` to a reachable host (the Compose template points at the `diagnostic-agent` service on the internal network), call `run-diagnostic` against that URL and do not launch a local server.
 
 ## Procedure
 
@@ -66,7 +66,7 @@ MLFLOW_TRACKING_URI=
 MLFLOW_EXP_NAME=Deepfix-server
 ```
 
-`DEEPFIX_LLM_MODEL_NAME` is any model id your `DEEPFIX_LLM_BASE_URL` serves. `openai/gpt-6-luna-pro` is the value in `example.env` and the `Settings` default; use the same one unless you have a reason to differ.
+`DEEPFIX_LLM_MODEL_NAME` is any model id your `DEEPFIX_LLM_BASE_URL` serves. There is no `Settings` default: `example.env` sets `openai/gpt-6-luna-pro` for the diagnostic agent; use whatever your deployment sets unless you have a reason to differ.
 
 Do not commit API keys. Do not assume the RAG `.env` in the repo root satisfies these names.
 
