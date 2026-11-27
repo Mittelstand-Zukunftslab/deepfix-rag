@@ -1,10 +1,8 @@
 # DeepFix
 
+![DeepFix-RAG Cover](assets/cover.jpg)
+
 DeepFix answers questions over a company's own documents and keeps getting better at finding them. It is a RAG system for German SMEs built on [LlamaIndex](https://www.llamaindex.ai/) with a [LanceDB](https://lancedb.com/) vector store on [RustFS](https://rustfs.com/), wrapped in a product people can sign in to, plus an optimizer that tunes retrieval on their own feedback.
-
-[![DeepFix admin mode tour: Ask, Optimization, History and the Hermes chat](docs/media/deepfix-admin-tour-preview.gif)](docs/media/deepfix-admin-tour.mp4)
-
-The clip above is a 2 fps sample of the [104-second recording](docs/media/deepfix-admin-tour.mp4), every frame of which is captioned. GitHub does not play a committed MP4 inline, so that link downloads the file for your own player; the chapter list, the subtitle file, and the written guide sit in [Admin mode tour](#admin-mode-tour) below.
 
 The pipeline is deterministic: chunking, dense/BM25/hybrid retrieval, optional reranking, and synthesis are configured by one validated YAML file. Around it sit three things that are kept deliberately separate:
 
@@ -36,11 +34,13 @@ Accounts and roles live in the web app (Better Auth, `member` and `admin`). Admi
 
 ## Admin mode tour
 
+[![DeepFix admin mode tour: Ask, Optimization, History and the Hermes chat](docs/media/deepfix-admin-tour-preview.gif)](docs/media/deepfix-admin-tour.mp4)
+
 A 104-second recording of the live admin experience: Ask, Optimization, History, and the Hermes chat, in that order. Captions are burned in at the bottom, and the same cues ship as a subtitle file.
 
 **[Watch the full recording (MP4, 104 s)](docs/media/deepfix-admin-tour.mp4)** · **[Preview GIF](docs/media/deepfix-admin-tour-preview.gif)** · **[Subtitles](docs/media/deepfix-admin-tour.srt)**
 
-The preview at the top of this page is the same recording sampled at 2 fps and scaled to 768 px wide, so it loads as an image everywhere; the MP4 is the readable copy, with the full frame and the captions at their original size.
+The preview above is the same recording sampled at 2 fps and scaled to 768 px wide, so it loads as an image everywhere; GitHub does not play a committed MP4 inline, so clicking it or the MP4 link downloads the full-frame copy with the captions at their original size.
 
 | Time | Segment |
 | --- | :--- |
