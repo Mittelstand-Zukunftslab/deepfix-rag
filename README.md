@@ -2,7 +2,7 @@
 
 ![DeepFix-RAG Cover](assets/cover.jpg)
 
-DeepFix answers questions over a company's own documents and keeps getting better at finding them. It is a RAG system for German SMEs built on [LlamaIndex](https://www.llamaindex.ai/) with a [LanceDB](https://lancedb.com/) vector store on [RustFS](https://rustfs.com/), wrapped in a product people can sign in to, plus an optimizer that tunes retrieval on their own feedback.
+DeepFix-RAG answers questions over a company's own documents and keeps getting better at finding them. It is a RAG system for German SMEs built on [LlamaIndex](https://www.llamaindex.ai/) with a [LanceDB](https://lancedb.com/) vector store on [RustFS](https://rustfs.com/), wrapped in a product people can sign in to, plus an optimizer that tunes retrieval on their own feedback.
 
 The pipeline is deterministic: chunking, dense/BM25/hybrid retrieval, optional reranking, and synthesis are configured by one validated YAML file. Around it sit three things that are kept deliberately separate:
 
